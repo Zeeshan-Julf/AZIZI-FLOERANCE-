@@ -4,7 +4,7 @@ export const BROCHURE_CONFIG = {
    * Replace with the official sales number in international format (digits only, no '+' or spaces).
    * Example for UAE: '971501234567'
    */
-  whatsappNumber: '971500000000',
+  whatsappNumber: '971508385779',
 
   /** Dedicated WhatsApp number for the "Register Your Interest" section button */
   registrationWhatsAppNumber: '971508385779',
@@ -37,7 +37,7 @@ export function getWhatsAppUrl(): string {
 }
 
 export const PRIMARY_INTEREST_MESSAGE =
-  "Hi, I'm interested in Azizi Florence in Sharjah and would like to discuss this investment opportunity.";
+  "Hi, I'm interested in Azizi Florence and would like to know more.";
 
 export type ApartmentOptionId = 'studio' | '1-bedroom' | '2-3-bedrooms';
 

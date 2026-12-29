@@ -1,4 +1,11 @@
-export const META_PIXEL_ID = '29159766070361419';
+import {
+  AUTHORIZED_PRODUCTION_HOSTNAMES,
+  META_PIXEL_ID,
+  isProductionTrackingAuthorized,
+  type TrackingAuthorizationInput,
+} from './authorizationConfig';
+
+export { AUTHORIZED_PRODUCTION_HOSTNAMES, META_PIXEL_ID };
 
 const SESSION_STORAGE_KEY = 'florence_meta_tracking_session_v1';
 const SESSION_LOCK_KEY = 'florence_meta_tracking_lock_v1';
@@ -20,21 +27,24 @@ const INITIAL_SCROLL_GRACE_MS = 600;
 /** Fallback time window for user scroll intent after wheel/touch/key/scrollbar input */
 const MANUAL_SCROLL_INTENT_WINDOW_MS = 2500;
 
+/** Bounded retry backoff schedule (ms) when cross-tab lock is momentarily contended */
+const CONTENTION_RETRY_DELAYS_MS = [20, 40, 80, 120, 200] as const;
+
 export type FlorenceEventName =
   | 'Florence_PageView'
   | 'Florence_50Percent'
   | 'Florence_100Percent'
   | 'Florence_ViewPlan'
-  | 'Florence_WhatsApp'
-  | 'Florence_Registered'
-  | 'Florence_Interest';
+  | 'Florence_Interest'
+  | 'Florence_Register'
+  | 'Florence_Lead';
 
-interface FiredEventRecord {
+export interface FiredEventRecord {
   eventId: string;
   firedAt: number;
 }
 
-interface TrackingSessionState {
+export interface TrackingSessionState {
   sessionId: string;
   startedAt: number;
   lastActivityAt: number;
@@ -44,7 +54,12 @@ interface TrackingSessionState {
 
 type BroadcastMessage =
   | { type: 'STATE_SYNC'; state: TrackingSessionState }
-  | { type: 'EVENT_FIRED'; sessionId: string; eventName: FlorenceEventName; record: FiredEventRecord };
+  | {
+      type: 'EVENT_FIRED';
+      sessionId: string;
+      eventName: FlorenceEventName;
+      record: FiredEventRecord;
+    };
 
 type FbqFunction = (
   command: 'init' | 'track' | 'trackCustom' | 'consent',
@@ -57,8 +72,10 @@ declare global {
   interface Window {
     fbq?: FbqFunction;
     __FLORENCE_META_PIXEL_INITIALIZED__?: boolean;
+    __FLORENCE_META_TRACKING_AUTHORIZED__?: boolean;
     __FLORENCE_TRACKING_CONSENT__?: boolean;
     florenceTracking?: {
+      isAuthorized: () => boolean;
       setConsent: (granted: boolean) => void;
       hasConsent: () => boolean;
       getSessionSnapshot: () => TrackingSessionState | null;
@@ -66,28 +83,32 @@ declare global {
   }
 }
 
-/* -------------------------------------------------------------------------- */
-/* Module-level singleton runtime state                                       */
-/* -------------------------------------------------------------------------- */
+interface FireOptions {
+  params?: Record<string, unknown>;
+  requiresEvent?: FlorenceEventName;
+  touchActivity?: boolean;
+  synchronous?: boolean;
+  onResult?: (result: FireResult) => void;
+}
 
-const tabId = generateUniqueToken('tab');
-const firedInMemory = new Set<string>(); // `${sessionId}:${eventName}`
+interface FireResult {
+  fired: boolean;
+  blockedByAuthorization?: boolean;
+  blockedByConsent?: boolean;
+  sessionId: string;
+  eventId?: string;
+}
 
-let isInitialized = false;
-let cleanupListeners: (() => void) | null = null;
-let broadcastChannel: BroadcastChannel | null = null;
-let memoryState: TrackingSessionState | null = null;
-let lastActivityFlushAt = 0;
-
-/* Manual vs programmatic scroll tracking state */
-let initializedAt = 0;
-let lastKnownScrollY = 0;
-let lastManualScrollIntentAt = 0;
-let lastTouchClientY: number | null = null;
-let isScrollbarDragging = false;
-let isProgrammaticScrollActive = false;
-let programmaticScrollSettleTimer: number | null = null;
-let scrollRafPending = false;
+export interface MetaPixelTrackerInstance {
+  isTrackingAuthorized: () => boolean;
+  hasTrackingConsent: () => boolean;
+  setTrackingConsent: (granted: boolean) => void;
+  initMetaPixelTracking: () => () => void;
+  trackViewPlan: () => void;
+  trackWhatsAppInterest: () => void;
+  trackRegistered: (apartmentPreference: string) => void;
+  beginProgrammaticScroll: () => void;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Utilities                                                                  */
@@ -143,980 +164,1141 @@ function safeRemoveStorage(key: string): void {
   }
 }
 
-/* -------------------------------------------------------------------------- */
-/* Consent Management                                                         */
-/* -------------------------------------------------------------------------- */
+function getDefaultAuthorizationInput(): TrackingAuthorizationInput {
+  const envEnabled =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env as Record<string, unknown>).VITE_META_TRACKING_ENABLED
+      : undefined;
+  const hostname =
+    typeof window !== 'undefined' && window.location
+      ? window.location.hostname
+      : undefined;
 
-export function hasTrackingConsent(): boolean {
-  if (typeof window === 'undefined') {
-    return false;
-  }
-  if (window.__FLORENCE_TRACKING_CONSENT__ === false) {
-    return false;
-  }
-  const stored = safeReadStorage(CONSENT_STORAGE_KEY);
-  if (stored === 'denied') {
-    return false;
-  }
-  return true;
-}
-
-export function setTrackingConsent(granted: boolean): void {
-  if (typeof window === 'undefined') {
-    return;
-  }
-  window.__FLORENCE_TRACKING_CONSENT__ = granted;
-  safeWriteStorage(CONSENT_STORAGE_KEY, granted ? 'granted' : 'denied');
-  if (typeof window.fbq === 'function') {
-    window.fbq('consent', granted ? 'grant' : 'revoke');
-  }
-}
-
-/* -------------------------------------------------------------------------- */
-/* Session Storage & Cross-Tab Synchronization                                */
-/* -------------------------------------------------------------------------- */
-
-function parseSessionState(raw: string | null): TrackingSessionState | null {
-  if (!raw) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(raw) as Partial<TrackingSessionState>;
-    if (
-      !parsed ||
-      typeof parsed.sessionId !== 'string' ||
-      typeof parsed.startedAt !== 'number' ||
-      typeof parsed.lastActivityAt !== 'number' ||
-      typeof parsed.events !== 'object' ||
-      parsed.events === null
-    ) {
-      return null;
-    }
-    return {
-      sessionId: parsed.sessionId,
-      startedAt: parsed.startedAt,
-      lastActivityAt: parsed.lastActivityAt,
-      events: { ...parsed.events },
-      version: typeof parsed.version === 'number' ? parsed.version : 0,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function isSessionExpired(state: TrackingSessionState, now: number): boolean {
-  return now - state.lastActivityAt >= SESSION_INACTIVITY_TIMEOUT_MS;
-}
-
-function createFreshSession(now: number): TrackingSessionState {
   return {
-    sessionId: generateUniqueToken('sess'),
-    startedAt: now,
-    lastActivityAt: now,
-    events: {},
-    version: 1,
+    enabled: envEnabled,
+    hostname,
+    allowlist: AUTHORIZED_PRODUCTION_HOSTNAMES,
   };
 }
 
-function readLatestState(): TrackingSessionState | null {
-  const fromStorage = parseSessionState(safeReadStorage(SESSION_STORAGE_KEY));
-  if (!fromStorage) {
-    return memoryState;
-  }
-  if (!memoryState) {
-    memoryState = fromStorage;
-    return fromStorage;
-  }
-
-  // Prefer the newest active session; if same session, merge event maps safely
-  if (fromStorage.sessionId === memoryState.sessionId) {
-    const merged: TrackingSessionState = {
-      sessionId: fromStorage.sessionId,
-      startedAt: Math.min(fromStorage.startedAt, memoryState.startedAt),
-      lastActivityAt: Math.max(fromStorage.lastActivityAt, memoryState.lastActivityAt),
-      events: { ...memoryState.events, ...fromStorage.events },
-      version: Math.max(fromStorage.version, memoryState.version),
-    };
-    memoryState = merged;
-    return merged;
-  }
-
-  // Different sessions: keep whichever has the newer startedAt
-  if (fromStorage.startedAt >= memoryState.startedAt) {
-    memoryState = fromStorage;
-    return fromStorage;
-  }
-
-  return memoryState;
-}
-
-function persistState(state: TrackingSessionState): void {
-  const now = Date.now();
-  const stored = parseSessionState(safeReadStorage(SESSION_STORAGE_KEY));
-  const { state: reconciled, shouldPersist } = reconcileTwoStates(state, stored, now);
-  memoryState = reconciled;
-  if (shouldPersist) {
-    safeWriteStorage(SESSION_STORAGE_KEY, JSON.stringify(reconciled));
-    broadcastMessage({ type: 'STATE_SYNC', state: reconciled });
-  }
-}
-
-function broadcastMessage(message: BroadcastMessage): void {
-  if (!broadcastChannel) {
-    return;
-  }
-  try {
-    broadcastChannel.postMessage(message);
-  } catch {
-    // Channel may be closed during page teardown
-  }
-}
-
-function mergeExternalState(incoming: TrackingSessionState): void {
-  const current = memoryState;
-  if (!current) {
-    memoryState = incoming;
-    return;
-  }
-
-  if (incoming.sessionId === current.sessionId) {
-    const mergedEvents = { ...current.events, ...incoming.events };
-    for (const key of Object.keys(mergedEvents) as FlorenceEventName[]) {
-      if (mergedEvents[key]) {
-        firedInMemory.add(`${incoming.sessionId}:${key}`);
-      }
-    }
-    memoryState = {
-      sessionId: current.sessionId,
-      startedAt: Math.min(current.startedAt, incoming.startedAt),
-      lastActivityAt: Math.max(current.lastActivityAt, incoming.lastActivityAt),
-      events: mergedEvents,
-      version: Math.max(current.version, incoming.version),
-    };
-    return;
-  }
-
-  if (incoming.startedAt >= current.startedAt) {
-    memoryState = incoming;
-    for (const key of Object.keys(incoming.events) as FlorenceEventName[]) {
-      if (incoming.events[key]) {
-        firedInMemory.add(`${incoming.sessionId}:${key}`);
-      }
-    }
-  }
-}
-
-function reconcileTwoStates(
-  local: TrackingSessionState,
-  stored: TrackingSessionState | null,
-  now: number
-): { state: TrackingSessionState; shouldPersist: boolean } {
-  if (!stored) {
-    return { state: local, shouldPersist: true };
-  }
-
-  // Same session: merge fired events (preserve earliest firedAt) and latest genuine activity timestamp
-  if (stored.sessionId === local.sessionId) {
-    const mergedEvents: Partial<Record<FlorenceEventName, FiredEventRecord>> = {
-      ...stored.events,
-    };
-    let addedEvent = false;
-    for (const key of Object.keys(local.events) as FlorenceEventName[]) {
-      const localRec = local.events[key];
-      const storedRec = stored.events[key];
-      if (localRec && !storedRec) {
-        mergedEvents[key] = localRec;
-        addedEvent = true;
-      } else if (localRec && storedRec && localRec.firedAt < storedRec.firedAt) {
-        mergedEvents[key] = localRec;
-      }
-    }
-    const maxActivity = Math.max(stored.lastActivityAt, local.lastActivityAt);
-    const shouldPersist = addedEvent || maxActivity > stored.lastActivityAt;
-    return {
-      state: {
-        sessionId: stored.sessionId,
-        startedAt: Math.min(stored.startedAt, local.startedAt),
-        lastActivityAt: maxActivity,
-        events: mergedEvents,
-        version: Math.max(stored.version, local.version) + (shouldPersist ? 1 : 0),
-      },
-      shouldPersist,
-    };
-  }
-
-  // Different sessions: NEVER merge event histories across sessions.
-  const localExpired = isSessionExpired(local, now);
-  const storedExpired = isSessionExpired(stored, now);
-
-  if (localExpired && !storedExpired) {
-    return { state: stored, shouldPersist: false };
-  }
-  if (!localExpired && storedExpired) {
-    return { state: local, shouldPersist: true };
-  }
-  // Prefer the strictly newer session (on equal startedAt, preserve persisted state)
-  if (stored.startedAt >= local.startedAt) {
-    return { state: stored, shouldPersist: false };
-  }
-  return { state: local, shouldPersist: true };
-}
-
 /**
- * Attempts to acquire a strict exclusive cross-tab lock using write-then-verify
- * ownership checks in localStorage. Never executes fn() without owning the lock.
+ * Pure authorization check synchronized with index.html bootstrap rules.
+ * Returns true ONLY when VITE_META_TRACKING_ENABLED === 'true' AND
+ * hostname exactly matches an explicitly listed production hostname.
  */
-function tryRunWithExclusiveSyncLock<T>(
-  fn: () => T,
-  maxWaitMs = 0
-): { acquired: true; value: T } | { acquired: false } {
-  const start = Date.now();
-  const token = generateUniqueToken('tok');
-  const MAX_SYNC_ATTEMPTS = maxWaitMs > 0 ? 40 : 1;
+export function isTrackingAuthorized(
+  override?: Partial<TrackingAuthorizationInput>
+): boolean {
+  const base = getDefaultAuthorizationInput();
+  return isProductionTrackingAuthorized({
+    enabled: override && 'enabled' in override ? override.enabled : base.enabled,
+    hostname: override && 'hostname' in override ? override.hostname : base.hostname,
+    allowlist: override && 'allowlist' in override ? override.allowlist : base.allowlist,
+  });
+}
 
-  for (let attempt = 0; attempt < MAX_SYNC_ATTEMPTS; attempt += 1) {
-    const now = Date.now();
-    const rawLock = safeReadStorage(SESSION_LOCK_KEY);
-    let heldByOther = false;
+/* -------------------------------------------------------------------------- */
+/* Tracker Factory (supports isolated multi-tab testing & single runtime)     */
+/* -------------------------------------------------------------------------- */
 
-    if (rawLock) {
-      try {
-        const existing = JSON.parse(rawLock) as {
-          owner: string;
-          token?: string;
-          expiresAt: number;
-        };
-        if (existing.owner !== tabId && existing.expiresAt > now) {
-          heldByOther = true;
-        }
-      } catch {
-        heldByOther = false;
+export function createMetaPixelTracker(
+  getAuthInput: () => TrackingAuthorizationInput = getDefaultAuthorizationInput
+): MetaPixelTrackerInstance {
+  const tabId = generateUniqueToken('tab');
+  const firedInMemory = new Set<string>(); // `${sessionId}:${eventName}`
+  const pendingRetryTimers = new Set<number>();
+
+  let isInitialized = false;
+  let cleanupListeners: (() => void) | null = null;
+  let broadcastChannel: BroadcastChannel | null = null;
+  let memoryState: TrackingSessionState | null = null;
+  let lastActivityFlushAt = 0;
+
+  /* Manual vs programmatic scroll tracking state */
+  let initializedAt = 0;
+  let lastKnownScrollY = 0;
+  let lastManualScrollIntentAt = 0;
+  let lastTouchClientY: number | null = null;
+  let isScrollbarDragging = false;
+  let isProgrammaticScrollActive = false;
+  let programmaticScrollSettleTimer: number | null = null;
+  let scrollRafPending = false;
+
+  function checkAuthorized(): boolean {
+    if (typeof window === 'undefined') {
+      return false;
+    }
+    return isProductionTrackingAuthorized(getAuthInput());
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Consent Management                                                       */
+  /* ------------------------------------------------------------------------ */
+
+  function hasTrackingConsent(): boolean {
+    if (typeof window === 'undefined') {
+      return false;
+    }
+    if (window.__FLORENCE_TRACKING_CONSENT__ === false) {
+      return false;
+    }
+    const stored = safeReadStorage(CONSENT_STORAGE_KEY);
+    if (stored === 'denied') {
+      return false;
+    }
+    return true;
+  }
+
+  function setTrackingConsent(granted: boolean): void {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    window.__FLORENCE_TRACKING_CONSENT__ = granted;
+    safeWriteStorage(CONSENT_STORAGE_KEY, granted ? 'granted' : 'denied');
+    if (checkAuthorized() && typeof window.fbq === 'function') {
+      window.fbq('consent', granted ? 'grant' : 'revoke');
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Session Storage & Cross-Tab Synchronization                              */
+  /* ------------------------------------------------------------------------ */
+
+  function parseSessionState(raw: string | null): TrackingSessionState | null {
+    if (!raw) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(raw) as Partial<TrackingSessionState>;
+      if (
+        !parsed ||
+        typeof parsed.sessionId !== 'string' ||
+        typeof parsed.startedAt !== 'number' ||
+        typeof parsed.lastActivityAt !== 'number' ||
+        typeof parsed.events !== 'object' ||
+        parsed.events === null
+      ) {
+        return null;
       }
+      return {
+        sessionId: parsed.sessionId,
+        startedAt: parsed.startedAt,
+        lastActivityAt: parsed.lastActivityAt,
+        events: { ...parsed.events },
+        version: typeof parsed.version === 'number' ? parsed.version : 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function isSessionExpired(state: TrackingSessionState, now: number): boolean {
+    return now - state.lastActivityAt >= SESSION_INACTIVITY_TIMEOUT_MS;
+  }
+
+  function createFreshSession(now: number): TrackingSessionState {
+    return {
+      sessionId: generateUniqueToken('sess'),
+      startedAt: now,
+      lastActivityAt: now,
+      events: {},
+      version: 1,
+    };
+  }
+
+  function reconcileTwoStates(
+    local: TrackingSessionState,
+    stored: TrackingSessionState | null,
+    now: number
+  ): { state: TrackingSessionState; shouldPersist: boolean } {
+    if (!stored) {
+      return { state: local, shouldPersist: true };
     }
 
-    if (!heldByOther) {
-      const claimPayload = JSON.stringify({
-        owner: tabId,
-        token,
-        expiresAt: now + LOCK_TTL_MS,
-      });
-      const wrote = safeWriteStorage(SESSION_LOCK_KEY, claimPayload);
-      if (!wrote) {
-        // Storage unavailable (e.g. restricted private mode): run safely scoped to this tab only
-        return { acquired: true, value: fn() };
+    // Same session: merge fired events (preserve earliest firedAt) and latest genuine activity timestamp
+    if (stored.sessionId === local.sessionId) {
+      const mergedEvents: Partial<Record<FlorenceEventName, FiredEventRecord>> = {
+        ...stored.events,
+      };
+      let addedEvent = false;
+      for (const key of Object.keys(local.events) as FlorenceEventName[]) {
+        const localRec = local.events[key];
+        const storedRec = stored.events[key];
+        if (localRec && !storedRec) {
+          mergedEvents[key] = localRec;
+          addedEvent = true;
+        } else if (localRec && storedRec && localRec.firedAt < storedRec.firedAt) {
+          mergedEvents[key] = localRec;
+        }
       }
+      const maxActivity = Math.max(stored.lastActivityAt, local.lastActivityAt);
+      const shouldPersist = addedEvent || maxActivity > stored.lastActivityAt;
+      return {
+        state: {
+          sessionId: stored.sessionId,
+          startedAt: Math.min(stored.startedAt, local.startedAt),
+          lastActivityAt: maxActivity,
+          events: mergedEvents,
+          version: Math.max(stored.version, local.version) + (shouldPersist ? 1 : 0),
+        },
+        shouldPersist,
+      };
+    }
 
-      // Write-then-verify ownership to defeat simultaneous cross-tab claims
-      const verifyRaw = safeReadStorage(SESSION_LOCK_KEY);
-      let ownsLock = false;
-      if (verifyRaw) {
+    // Different sessions: NEVER merge event histories across sessions.
+    const localExpired = isSessionExpired(local, now);
+    const storedExpired = isSessionExpired(stored, now);
+
+    if (localExpired && !storedExpired) {
+      return { state: stored, shouldPersist: false };
+    }
+    if (!localExpired && storedExpired) {
+      return { state: local, shouldPersist: true };
+    }
+    if (stored.startedAt >= local.startedAt) {
+      return { state: stored, shouldPersist: false };
+    }
+    return { state: local, shouldPersist: true };
+  }
+
+  function readLatestState(): TrackingSessionState | null {
+    const fromStorage = parseSessionState(safeReadStorage(SESSION_STORAGE_KEY));
+    if (!fromStorage) {
+      return memoryState;
+    }
+    if (!memoryState) {
+      memoryState = fromStorage;
+      return fromStorage;
+    }
+
+    const { state } = reconcileTwoStates(memoryState, fromStorage, Date.now());
+    memoryState = state;
+    return state;
+  }
+
+  function broadcastMessage(message: BroadcastMessage): void {
+    if (!broadcastChannel) {
+      return;
+    }
+    try {
+      broadcastChannel.postMessage(message);
+    } catch {
+      // Channel may be closed during page teardown
+    }
+  }
+
+  function persistState(state: TrackingSessionState): void {
+    const now = Date.now();
+    const stored = parseSessionState(safeReadStorage(SESSION_STORAGE_KEY));
+    const { state: reconciled, shouldPersist } = reconcileTwoStates(state, stored, now);
+    memoryState = reconciled;
+    if (shouldPersist) {
+      safeWriteStorage(SESSION_STORAGE_KEY, JSON.stringify(reconciled));
+      broadcastMessage({ type: 'STATE_SYNC', state: reconciled });
+    }
+  }
+
+  function mergeExternalState(incoming: TrackingSessionState): void {
+    const current = memoryState;
+    if (!current) {
+      memoryState = incoming;
+      for (const key of Object.keys(incoming.events) as FlorenceEventName[]) {
+        if (incoming.events[key]) {
+          firedInMemory.add(`${incoming.sessionId}:${key}`);
+        }
+      }
+      return;
+    }
+
+    const { state: reconciled } = reconcileTwoStates(current, incoming, Date.now());
+    memoryState = reconciled;
+    for (const key of Object.keys(reconciled.events) as FlorenceEventName[]) {
+      if (reconciled.events[key]) {
+        firedInMemory.add(`${reconciled.sessionId}:${key}`);
+      }
+    }
+  }
+
+  /**
+   * Acquires a strict exclusive cross-tab lock using write-then-verify
+   * ownership checks in localStorage. Never executes fn() without owning the lock.
+   */
+  function tryRunWithExclusiveSyncLock<T>(
+    fn: () => T,
+    maxWaitMs = 0
+  ): { acquired: true; value: T } | { acquired: false } {
+    const start = Date.now();
+    const token = generateUniqueToken('tok');
+    const MAX_SYNC_ATTEMPTS = maxWaitMs > 0 ? 40 : 1;
+
+    for (let attempt = 0; attempt < MAX_SYNC_ATTEMPTS; attempt += 1) {
+      const now = Date.now();
+      const rawLock = safeReadStorage(SESSION_LOCK_KEY);
+      let heldByOther = false;
+
+      if (rawLock) {
         try {
-          const verified = JSON.parse(verifyRaw) as {
+          const existing = JSON.parse(rawLock) as {
             owner: string;
             token?: string;
+            expiresAt: number;
           };
-          ownsLock = verified.owner === tabId && verified.token === token;
+          if (existing.owner !== tabId && existing.expiresAt > now) {
+            heldByOther = true;
+          }
         } catch {
-          ownsLock = false;
+          heldByOther = false;
         }
       }
 
-      if (ownsLock) {
-        try {
+      if (!heldByOther) {
+        const claimPayload = JSON.stringify({
+          owner: tabId,
+          token,
+          expiresAt: now + LOCK_TTL_MS,
+        });
+        const wrote = safeWriteStorage(SESSION_LOCK_KEY, claimPayload);
+        if (!wrote) {
+          // Storage unavailable (e.g. restricted private mode): run safely scoped to this tab only
           return { acquired: true, value: fn() };
-        } finally {
-          const releaseRaw = safeReadStorage(SESSION_LOCK_KEY);
-          if (releaseRaw) {
-            try {
-              const current = JSON.parse(releaseRaw) as {
-                owner: string;
-                token?: string;
-              };
-              if (current.owner === tabId && current.token === token) {
-                safeRemoveStorage(SESSION_LOCK_KEY);
+        }
+
+        // Write-then-verify ownership to defeat simultaneous cross-tab claims
+        const verifyRaw = safeReadStorage(SESSION_LOCK_KEY);
+        let ownsLock = false;
+        if (verifyRaw) {
+          try {
+            const verified = JSON.parse(verifyRaw) as {
+              owner: string;
+              token?: string;
+            };
+            ownsLock = verified.owner === tabId && verified.token === token;
+          } catch {
+            ownsLock = false;
+          }
+        }
+
+        if (ownsLock) {
+          try {
+            return { acquired: true, value: fn() };
+          } finally {
+            const releaseRaw = safeReadStorage(SESSION_LOCK_KEY);
+            if (releaseRaw) {
+              try {
+                const current = JSON.parse(releaseRaw) as {
+                  owner: string;
+                  token?: string;
+                };
+                if (current.owner === tabId && current.token === token) {
+                  safeRemoveStorage(SESSION_LOCK_KEY);
+                }
+              } catch {
+                // Ignore malformed lock cleanup
               }
-            } catch {
-              // Ignore malformed lock cleanup
             }
           }
         }
       }
+
+      if (maxWaitMs <= 0 || Date.now() - start >= maxWaitMs) {
+        return { acquired: false };
+      }
     }
 
-    if (maxWaitMs <= 0 || Date.now() - start >= maxWaitMs) {
-      return { acquired: false };
-    }
+    return { acquired: false };
   }
 
-  return { acquired: false };
-}
+  function scheduleBoundedLockRetry<T>(
+    fn: () => T,
+    onComplete?: (value: T) => void
+  ): void {
+    let completed = false;
+    const finish = (value: T) => {
+      if (completed) {
+        return;
+      }
+      completed = true;
+      onComplete?.(value);
+    };
 
-/**
- * Coordinates non-urgent events via Web Locks API where supported, falling back
- * to the strict write-then-verify localStorage lock with bounded retry.
- */
-function runCoordinated<T>(
-  fn: () => T,
-  options: { synchronous?: boolean; onComplete?: (value: T) => void } = {}
-): { executed: boolean; value?: T } {
-  const { synchronous = false, onComplete } = options;
+    const runBackoffAttempt = (retryIndex: number) => {
+      if (completed || !checkAuthorized()) {
+        return;
+      }
+      const locked = tryRunWithExclusiveSyncLock(fn, 0);
+      if (locked.acquired) {
+        finish(locked.value);
+        return;
+      }
+      if (retryIndex < CONTENTION_RETRY_DELAYS_MS.length) {
+        const delay = CONTENTION_RETRY_DELAYS_MS[retryIndex];
+        const timerId = window.setTimeout(() => {
+          pendingRetryTimers.delete(timerId);
+          runBackoffAttempt(retryIndex + 1);
+        }, delay);
+        pendingRetryTimers.add(timerId);
+      }
+    };
 
-  // Synchronous path for immediate pre-navigation events (WhatsApp / Registered)
-  if (synchronous) {
-    const attempt = tryRunWithExclusiveSyncLock(fn, 25);
-    if (!attempt.acquired) {
-      return { executed: false };
-    }
-    onComplete?.(attempt.value);
-    return { executed: true, value: attempt.value };
-  }
+    const navLocks =
+      typeof navigator !== 'undefined' &&
+      'locks' in navigator &&
+      typeof navigator.locks?.request === 'function'
+        ? navigator.locks
+        : null;
 
-  // Prefer Web Locks API when available for seamless cross-tab serialization
-  const navLocks =
-    typeof navigator !== 'undefined' &&
-    'locks' in navigator &&
-    typeof navigator.locks?.request === 'function'
-      ? navigator.locks
-      : null;
-
-  if (navLocks) {
-    void navLocks
-      .request('florence_meta_tracking_lock_v1', { mode: 'exclusive' }, async () => {
-        const locked = tryRunWithExclusiveSyncLock(fn, 20);
-        if (locked.acquired) {
-          onComplete?.(locked.value);
-        }
-      })
-      .catch(() => {
-        const fallback = tryRunWithExclusiveSyncLock(fn, 20);
-        if (fallback.acquired) {
-          onComplete?.(fallback.value);
-        }
-      });
-    return { executed: true };
-  }
-
-  // Fallback for browsers without Web Locks API: strict lock with short async retries
-  const runWithRetry = (attemptCount: number) => {
-    const locked = tryRunWithExclusiveSyncLock(fn, 0);
-    if (locked.acquired) {
-      onComplete?.(locked.value);
+    if (navLocks) {
+      void navLocks
+        .request(SESSION_LOCK_KEY, { mode: 'exclusive' }, async () => {
+          if (completed || !checkAuthorized()) {
+            return;
+          }
+          const locked = tryRunWithExclusiveSyncLock(fn, 20);
+          if (locked.acquired) {
+            finish(locked.value);
+          } else {
+            runBackoffAttempt(0);
+          }
+        })
+        .catch(() => {
+          runBackoffAttempt(0);
+        });
       return;
     }
-    if (attemptCount < 4) {
-      window.setTimeout(() => runWithRetry(attemptCount + 1), 25 * (attemptCount + 1));
-    }
-  };
 
-  const immediate = tryRunWithExclusiveSyncLock(fn, 0);
-  if (immediate.acquired) {
-    onComplete?.(immediate.value);
-    return { executed: true, value: immediate.value };
+    const firstDelay = CONTENTION_RETRY_DELAYS_MS[0];
+    const timerId = window.setTimeout(() => {
+      pendingRetryTimers.delete(timerId);
+      runBackoffAttempt(1);
+    }, firstDelay);
+    pendingRetryTimers.add(timerId);
   }
 
-  window.setTimeout(() => runWithRetry(1), 25);
-  return { executed: false };
-}
+  /**
+   * Coordinates event commits across browser tabs with zero silent drops:
+   * - Synchronous path attempts immediate lock acquisition before navigation; if
+   *   momentarily contended by another tab, schedules a safe bounded retry so the
+   *   valid event completes without blocking navigation or causing duplicates.
+   * - Async path prefers Web Locks API with bounded localStorage fallback retry.
+   */
+  function runCoordinated<T>(
+    fn: () => T,
+    options: { synchronous?: boolean; onComplete?: (value: T) => void } = {}
+  ): { executed: boolean; value?: T } {
+    const { synchronous = false, onComplete } = options;
 
-/**
- * Retrieves the current valid session, creating a brand-new session if none
- * exists or if 30 consecutive minutes of inactivity have elapsed.
- */
-function ensureActiveSession(now: number, touchActivity: boolean): {
-  state: TrackingSessionState;
-  isNew: boolean;
-} {
-  const latest = readLatestState();
-  if (!latest || isSessionExpired(latest, now)) {
-    const fresh = createFreshSession(now);
-    persistState(fresh);
-    lastActivityFlushAt = now;
-    return { state: fresh, isNew: true };
-  }
-
-  if (touchActivity) {
-    const updated: TrackingSessionState = {
-      ...latest,
-      lastActivityAt: now,
-      version: latest.version + 1,
-    };
-    memoryState = updated;
-    if (now - lastActivityFlushAt >= ACTIVITY_WRITE_THROTTLE_MS) {
-      persistState(updated);
-      lastActivityFlushAt = now;
-    }
-    return { state: updated, isNew: false };
-  }
-
-  return { state: latest, isNew: false };
-}
-
-/* -------------------------------------------------------------------------- */
-/* Meta Pixel Event Dispatching                                               */
-/* -------------------------------------------------------------------------- */
-
-function dispatchToFbq(
-  eventName: FlorenceEventName,
-  eventId: string,
-  params?: Record<string, unknown>
-): void {
-  if (!hasTrackingConsent()) {
-    return;
-  }
-  if (typeof window === 'undefined' || typeof window.fbq !== 'function') {
-    return;
-  }
-  // Single Pixel instance initialized in index.html; pass unique eventID for CAPI deduplication
-  window.fbq('trackCustom', eventName, params ?? {}, { eventID: eventId });
-}
-
-interface FireOptions {
-  params?: Record<string, unknown>;
-  requiresEvent?: FlorenceEventName;
-  touchActivity?: boolean;
-  synchronous?: boolean;
-}
-
-interface FireResult {
-  fired: boolean;
-  blockedByConsent?: boolean;
-  sessionId: string;
-  eventId?: string;
-}
-
-/**
- * Atomically checks consent, session validity, prerequisite event, and per-session
- * once-only guards under an exclusive lock before committing or dispatching to fbq.
- */
-function fireCustomEventOnce(
-  eventName: FlorenceEventName,
-  options: FireOptions = {}
-): FireResult {
-  const now = Date.now();
-  const { params, requiresEvent, touchActivity = true, synchronous = true } = options;
-
-  let outcome: FireResult = { fired: false, sessionId: memoryState?.sessionId ?? '' };
-
-  runCoordinated(
-    () => {
-      const { state } = ensureActiveSession(now, touchActivity);
-      const guardKey = `${state.sessionId}:${eventName}`;
-
-      // CRITICAL: Check consent BEFORE committing any guard to firedInMemory or localStorage.
-      // Blocked events must not burn once-per-session guards if consent is later granted.
-      if (!hasTrackingConsent()) {
-        outcome = {
-          fired: false,
-          blockedByConsent: true,
-          sessionId: state.sessionId,
-        };
-        return outcome;
+    if (synchronous) {
+      const attempt = tryRunWithExclusiveSyncLock(fn, 25);
+      if (attempt.acquired) {
+        onComplete?.(attempt.value);
+        return { executed: true, value: attempt.value };
       }
+      // Lock momentarily held by another tab: schedule bounded async retry
+      scheduleBoundedLockRetry(fn, onComplete);
+      return { executed: false };
+    }
 
-      // Prerequisite check (e.g. Florence_100Percent requires Florence_50Percent in same session)
-      if (requiresEvent) {
-        const prereqKey = `${state.sessionId}:${requiresEvent}`;
-        const hasPrereq =
-          Boolean(state.events[requiresEvent]) || firedInMemory.has(prereqKey);
-        if (!hasPrereq) {
+    const navLocks =
+      typeof navigator !== 'undefined' &&
+      'locks' in navigator &&
+      typeof navigator.locks?.request === 'function'
+        ? navigator.locks
+        : null;
+
+    if (navLocks) {
+      scheduleBoundedLockRetry(fn, onComplete);
+      return { executed: false };
+    }
+
+    const immediate = tryRunWithExclusiveSyncLock(fn, 0);
+    if (immediate.acquired) {
+      onComplete?.(immediate.value);
+      return { executed: true, value: immediate.value };
+    }
+
+    scheduleBoundedLockRetry(fn, onComplete);
+    return { executed: false };
+  }
+
+  /**
+   * Retrieves the current valid session, creating a brand-new session if none
+   * exists or if 30 consecutive minutes of inactivity have elapsed.
+   */
+  function ensureActiveSession(
+    now: number,
+    touchActivity: boolean
+  ): { state: TrackingSessionState; isNew: boolean } {
+    const latest = readLatestState();
+    if (!latest || isSessionExpired(latest, now)) {
+      const fresh = createFreshSession(now);
+      persistState(fresh);
+      lastActivityFlushAt = now;
+      return { state: fresh, isNew: true };
+    }
+
+    if (touchActivity) {
+      const updated: TrackingSessionState = {
+        ...latest,
+        lastActivityAt: now,
+        version: latest.version + 1,
+      };
+      memoryState = updated;
+      if (now - lastActivityFlushAt >= ACTIVITY_WRITE_THROTTLE_MS) {
+        persistState(updated);
+        lastActivityFlushAt = now;
+      }
+      return { state: updated, isNew: false };
+    }
+
+    return { state: latest, isNew: false };
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Meta Pixel Event Dispatching                                             */
+  /* ------------------------------------------------------------------------ */
+
+  function dispatchToFbq(
+    eventName: FlorenceEventName,
+    eventId: string,
+    params?: Record<string, unknown>
+  ): void {
+    if (!checkAuthorized()) {
+      return;
+    }
+    if (!hasTrackingConsent()) {
+      return;
+    }
+    if (typeof window === 'undefined' || typeof window.fbq !== 'function') {
+      return;
+    }
+    // Single Pixel instance initialized in index.html; pass unique eventID for CAPI deduplication
+    window.fbq('trackCustom', eventName, params ?? {}, { eventID: eventId });
+  }
+
+  /**
+   * Atomically checks authorization, consent, session validity, prerequisite event,
+   * and per-session once-only guards under an exclusive lock before committing or dispatching.
+   */
+  function fireCustomEventOnce(
+    eventName: FlorenceEventName,
+    options: FireOptions = {}
+  ): FireResult {
+    if (!checkAuthorized()) {
+      const blocked: FireResult = {
+        fired: false,
+        blockedByAuthorization: true,
+        sessionId: '',
+      };
+      options.onResult?.(blocked);
+      return blocked;
+    }
+
+    const {
+      params,
+      requiresEvent,
+      touchActivity = true,
+      synchronous = true,
+      onResult,
+    } = options;
+
+    let outcome: FireResult = { fired: false, sessionId: memoryState?.sessionId ?? '' };
+
+    runCoordinated(
+      () => {
+        if (!checkAuthorized()) {
+          outcome = {
+            fired: false,
+            blockedByAuthorization: true,
+            sessionId: '',
+          };
+          return outcome;
+        }
+
+        const now = Date.now();
+        const { state } = ensureActiveSession(now, touchActivity);
+        const guardKey = `${state.sessionId}:${eventName}`;
+
+        // CRITICAL: Check consent BEFORE committing any guard to firedInMemory or localStorage.
+        if (!hasTrackingConsent()) {
+          outcome = {
+            fired: false,
+            blockedByConsent: true,
+            sessionId: state.sessionId,
+          };
+          return outcome;
+        }
+
+        // Prerequisite check (e.g. Florence_100Percent requires Florence_50Percent in same session)
+        if (requiresEvent) {
+          const prereqKey = `${state.sessionId}:${requiresEvent}`;
+          const hasPrereq =
+            Boolean(state.events[requiresEvent]) || firedInMemory.has(prereqKey);
+          if (!hasPrereq) {
+            outcome = { fired: false, sessionId: state.sessionId };
+            return outcome;
+          }
+        }
+
+        // Strict once-per-session duplicate guard (memory + localStorage)
+        if (firedInMemory.has(guardKey) || state.events[eventName]) {
+          firedInMemory.add(guardKey);
           outcome = { fired: false, sessionId: state.sessionId };
           return outcome;
         }
-      }
 
-      // Strict once-per-session duplicate guard (memory + localStorage)
-      if (firedInMemory.has(guardKey) || state.events[eventName]) {
-        firedInMemory.add(guardKey);
-        outcome = { fired: false, sessionId: state.sessionId };
-        return outcome;
-      }
+        // Re-read storage immediately prior to commit to guarantee latest cross-tab snapshot
+        const latestStored = parseSessionState(safeReadStorage(SESSION_STORAGE_KEY));
+        const baseState = reconcileTwoStates(state, latestStored, now).state;
+        const baseGuardKey = `${baseState.sessionId}:${eventName}`;
 
-      // Re-read storage immediately prior to commit to guarantee latest cross-tab snapshot
-      const latestStored = parseSessionState(safeReadStorage(SESSION_STORAGE_KEY));
-      const baseState = reconcileTwoStates(state, latestStored, now).state;
-      const baseGuardKey = `${baseState.sessionId}:${eventName}`;
-
-      if (firedInMemory.has(baseGuardKey) || baseState.events[eventName]) {
-        memoryState = baseState;
-        firedInMemory.add(baseGuardKey);
-        outcome = { fired: false, sessionId: baseState.sessionId };
-        return outcome;
-      }
-
-      // Commit guard FIRST so rapid double-clicks or re-renders can never double-fire
-      const eventId = createEventId(eventName, baseState.sessionId);
-      const record: FiredEventRecord = { eventId, firedAt: now };
-
-      const nextState: TrackingSessionState = {
-        ...baseState,
-        lastActivityAt: touchActivity ? now : baseState.lastActivityAt,
-        events: {
-          ...baseState.events,
-          [eventName]: record,
-        },
-        version: baseState.version + 1,
-      };
-
-      firedInMemory.add(baseGuardKey);
-      persistState(nextState);
-      lastActivityFlushAt = now;
-
-      broadcastMessage({
-        type: 'EVENT_FIRED',
-        sessionId: nextState.sessionId,
-        eventName,
-        record,
-      });
-
-      dispatchToFbq(eventName, eventId, params);
-
-      outcome = { fired: true, sessionId: nextState.sessionId, eventId };
-      return outcome;
-    },
-    { synchronous }
-  );
-
-  return outcome;
-}
-
-function triggerInterestIfNeeded(sourceEvent: 'Florence_WhatsApp' | 'Florence_Registered'): void {
-  fireCustomEventOnce('Florence_Interest', {
-    params: { source_event: sourceEvent },
-    touchActivity: true,
-  });
-}
-
-/* -------------------------------------------------------------------------- */
-/* Public Event Trigger API                                                   */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Triggers Florence_ViewPlan when visitor clicks the View Plan button.
- */
-export function trackViewPlan(): void {
-  fireCustomEventOnce('Florence_ViewPlan', {
-    params: { project: 'Azizi Florence, Sharjah' },
-    touchActivity: true,
-  });
-}
-
-/**
- * Triggers Florence_WhatsApp ONLY when visitor clicks "Yes, I'm Interested in Florence"
- * inside the confirmation popup, immediately before redirecting to WhatsApp.
- * Also triggers Florence_Interest (OR logic, max once per session).
- */
-export function trackWhatsAppInterest(): void {
-  const result = fireCustomEventOnce('Florence_WhatsApp', {
-    params: { project: 'Azizi Florence, Sharjah', intent: 'direct_whatsapp' },
-    touchActivity: true,
-    synchronous: true,
-  });
-  if (result.blockedByConsent || !hasTrackingConsent()) {
-    return;
-  }
-  // Strict OR logic: fire Florence_Interest only if Florence_WhatsApp fired in this session
-  if (result.fired || Boolean(readLatestState()?.events.Florence_WhatsApp)) {
-    triggerInterestIfNeeded('Florence_WhatsApp');
-  }
-}
-
-/**
- * Triggers Florence_Registered when visitor clicks the enabled
- * "Proceed with Registration" button immediately before WhatsApp handoff.
- * Also triggers Florence_Interest (OR logic, max once per session).
- */
-export function trackRegistered(apartmentPreference: string): void {
-  if (!apartmentPreference || apartmentPreference.trim().length === 0) {
-    return;
-  }
-  const result = fireCustomEventOnce('Florence_Registered', {
-    params: {
-      project: 'Azizi Florence, Sharjah',
-      apartment_preference: apartmentPreference,
-    },
-    touchActivity: true,
-    synchronous: true,
-  });
-  if (result.blockedByConsent || !hasTrackingConsent()) {
-    return;
-  }
-  // Strict OR logic: fire Florence_Interest at most once per session
-  if (result.fired || Boolean(readLatestState()?.events.Florence_Registered)) {
-    triggerInterestIfNeeded('Florence_Registered');
-  }
-}
-
-/**
- * Marks the start of a programmatic or anchor-induced scroll so that
- * Florence_50Percent / Florence_100Percent NEVER fire from automatic scrolling
- * and the session timeout is NOT extended.
- */
-export function beginProgrammaticScroll(): void {
-  isProgrammaticScrollActive = true;
-  lastKnownScrollY = window.scrollY;
-  if (programmaticScrollSettleTimer !== null) {
-    window.clearTimeout(programmaticScrollSettleTimer);
-  }
-  programmaticScrollSettleTimer = window.setTimeout(() => {
-    isProgrammaticScrollActive = false;
-    lastKnownScrollY = window.scrollY;
-    programmaticScrollSettleTimer = null;
-  }, 900);
-}
-
-function extendProgrammaticScrollSettle(): void {
-  if (!isProgrammaticScrollActive) {
-    return;
-  }
-  if (programmaticScrollSettleTimer !== null) {
-    window.clearTimeout(programmaticScrollSettleTimer);
-  }
-  programmaticScrollSettleTimer = window.setTimeout(() => {
-    isProgrammaticScrollActive = false;
-    lastKnownScrollY = window.scrollY;
-    programmaticScrollSettleTimer = null;
-  }, 220);
-}
-
-function cancelProgrammaticScrollByUser(): void {
-  if (!isProgrammaticScrollActive) {
-    return;
-  }
-  isProgrammaticScrollActive = false;
-  if (programmaticScrollSettleTimer !== null) {
-    window.clearTimeout(programmaticScrollSettleTimer);
-    programmaticScrollSettleTimer = null;
-  }
-}
-
-/* -------------------------------------------------------------------------- */
-/* Activity & Scroll Evaluation                                               */
-/* -------------------------------------------------------------------------- */
-
-function recordGenuineActivity(): void {
-  const now = Date.now();
-  ensureActiveSession(now, true);
-}
-
-function markManualScrollIntent(): void {
-  lastManualScrollIntentAt = Date.now();
-  cancelProgrammaticScrollByUser();
-  recordGenuineActivity();
-}
-
-function evaluateManualScrollDepth(): void {
-  const now = Date.now();
-  const currentScrollY = window.scrollY;
-
-  // Never evaluate during initial load grace window
-  if (now - initializedAt < INITIAL_SCROLL_GRACE_MS) {
-    lastKnownScrollY = currentScrollY;
-    return;
-  }
-
-  // Suppress automatic / button-induced / anchor-induced scrolling completely
-  if (isProgrammaticScrollActive) {
-    lastKnownScrollY = currentScrollY;
-    extendProgrammaticScrollSettle();
-    return;
-  }
-
-  // Only genuine downward scrolling counts
-  const isDownward = currentScrollY > lastKnownScrollY;
-  lastKnownScrollY = currentScrollY;
-
-  if (!isDownward) {
-    return;
-  }
-
-  // Require genuine manual scroll intent (active scrollbar drag OR recent wheel/touch/scroll key)
-  const hasManualIntent =
-    isScrollbarDragging ||
-    now - lastManualScrollIntentAt <= MANUAL_SCROLL_INTENT_WINDOW_MS;
-  if (!hasManualIntent) {
-    return;
-  }
-
-  // Keep intent alive throughout continuous manual scrollbar dragging
-  if (isScrollbarDragging) {
-    lastManualScrollIntentAt = now;
-  }
-
-  // Update session activity timestamp on genuine manual scroll
-  ensureActiveSession(now, true);
-
-  const maxScrollable =
-    document.documentElement.scrollHeight - window.innerHeight;
-  if (maxScrollable <= 0) {
-    return;
-  }
-
-  const scrollPercent = (currentScrollY / maxScrollable) * 100;
-
-  if (scrollPercent >= 50) {
-    fireCustomEventOnce('Florence_50Percent', {
-      params: { scroll_depth_threshold: 50 },
-      touchActivity: true,
-    });
-  }
-
-  if (scrollPercent >= 98) {
-    fireCustomEventOnce('Florence_100Percent', {
-      params: { scroll_depth_threshold: 98 },
-      requiresEvent: 'Florence_50Percent',
-      touchActivity: true,
-    });
-  }
-}
-
-/* -------------------------------------------------------------------------- */
-/* Initialization & Lifecycle                                                 */
-/* -------------------------------------------------------------------------- */
-
-export function initMetaPixelTracking(): () => void {
-  if (typeof window === 'undefined') {
-    return () => {};
-  }
-
-  if (isInitialized && cleanupListeners) {
-    return cleanupListeners;
-  }
-
-  isInitialized = true;
-  initializedAt = Date.now();
-  lastKnownScrollY = window.scrollY;
-
-  // Expose minimal inspection / consent API
-  window.florenceTracking = {
-    setConsent: setTrackingConsent,
-    hasConsent: hasTrackingConsent,
-    getSessionSnapshot: () => readLatestState(),
-  };
-
-  // Cross-tab BroadcastChannel
-  if (typeof BroadcastChannel !== 'undefined') {
-    try {
-      broadcastChannel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
-      broadcastChannel.addEventListener('message', (event: MessageEvent<BroadcastMessage>) => {
-        const msg = event.data;
-        if (!msg) return;
-        if (msg.type === 'STATE_SYNC') {
-          mergeExternalState(msg.state);
-        } else if (msg.type === 'EVENT_FIRED') {
-          firedInMemory.add(`${msg.sessionId}:${msg.eventName}`);
-          const current = readLatestState();
-          if (current && current.sessionId === msg.sessionId) {
-            memoryState = {
-              ...current,
-              events: {
-                ...current.events,
-                [msg.eventName]: msg.record,
-              },
-            };
-          }
+        if (firedInMemory.has(baseGuardKey) || baseState.events[eventName]) {
+          memoryState = baseState;
+          firedInMemory.add(baseGuardKey);
+          outcome = { fired: false, sessionId: baseState.sessionId };
+          return outcome;
         }
-      });
-    } catch {
-      broadcastChannel = null;
-    }
+
+        // Commit guard FIRST so rapid double-clicks or re-renders can never double-fire
+        const eventId = createEventId(eventName, baseState.sessionId);
+        const record: FiredEventRecord = { eventId, firedAt: now };
+
+        const nextState: TrackingSessionState = {
+          ...baseState,
+          lastActivityAt: touchActivity ? now : baseState.lastActivityAt,
+          events: {
+            ...baseState.events,
+            [eventName]: record,
+          },
+          version: baseState.version + 1,
+        };
+
+        firedInMemory.add(baseGuardKey);
+        persistState(nextState);
+        lastActivityFlushAt = now;
+
+        broadcastMessage({
+          type: 'EVENT_FIRED',
+          sessionId: nextState.sessionId,
+          eventName,
+          record,
+        });
+
+        dispatchToFbq(eventName, eventId, params);
+
+        outcome = { fired: true, sessionId: nextState.sessionId, eventId };
+        return outcome;
+      },
+      {
+        synchronous,
+        onComplete: (res) => {
+          onResult?.(res);
+        },
+      }
+    );
+
+    return outcome;
   }
 
-  // Cross-tab storage event listener
-  const handleStorage = (event: StorageEvent) => {
-    if (event.key !== SESSION_STORAGE_KEY || !event.newValue) {
+  function triggerLeadIfNeeded(
+    sourceEvent: 'Florence_Interest' | 'Florence_Register'
+  ): void {
+    if (!checkAuthorized() || !hasTrackingConsent()) {
       return;
     }
-    const incoming = parseSessionState(event.newValue);
-    if (incoming) {
-      mergeExternalState(incoming);
-    }
-  };
-
-  // Genuine user interaction listeners (never extend session via timers/animations)
-  const handleClick = (event: MouseEvent) => {
-    const target = event.target instanceof Element ? event.target : null;
-    const anchor = target?.closest('a[href^="#"]');
-    if (anchor) {
-      beginProgrammaticScroll();
-    }
-    recordGenuineActivity();
-  };
-
-  const handlePointerDown = (event: PointerEvent) => {
-    // Clicking/holding the vertical scrollbar track on desktop keeps manual scroll intent active
-    const docWidth = document.documentElement.clientWidth;
-    if (event.clientX >= docWidth - 4 && docWidth > 0) {
-      isScrollbarDragging = true;
-      markManualScrollIntent();
-      return;
-    }
-    recordGenuineActivity();
-  };
-
-  const handlePointerRelease = () => {
-    if (isScrollbarDragging) {
-      isScrollbarDragging = false;
-      lastManualScrollIntentAt = Date.now();
-    }
-  };
-
-  const handleVisibilityChange = () => {
-    if (document.visibilityState === 'hidden') {
-      isScrollbarDragging = false;
-    }
-  };
-
-  const handleWheel = (event: WheelEvent) => {
-    if (event.deltaY > 0) {
-      markManualScrollIntent();
-    } else if (event.deltaY < 0) {
-      cancelProgrammaticScrollByUser();
-      recordGenuineActivity();
-    }
-  };
-
-  const handleTouchStart = (event: TouchEvent) => {
-    if (event.touches.length > 0) {
-      lastTouchClientY = event.touches[0].clientY;
-    }
-    recordGenuineActivity();
-  };
-
-  const handleTouchMove = (event: TouchEvent) => {
-    if (event.touches.length === 0 || lastTouchClientY === null) {
-      return;
-    }
-    const currentY = event.touches[0].clientY;
-    const delta = lastTouchClientY - currentY; // Positive = finger dragged up = scroll down
-    lastTouchClientY = currentY;
-    if (delta > 2) {
-      markManualScrollIntent();
-    } else if (delta < -2) {
-      cancelProgrammaticScrollByUser();
-      recordGenuineActivity();
-    }
-  };
-
-  const handleTouchEnd = () => {
-    lastTouchClientY = null;
-  };
-
-  const handleKeyDown = (event: KeyboardEvent) => {
-    const scrollDownKeys = new Set(['ArrowDown', 'PageDown', 'End']);
-    const isSpaceDown = event.key === ' ' && !event.shiftKey;
-    if (scrollDownKeys.has(event.key) || isSpaceDown) {
-      markManualScrollIntent();
-      return;
-    }
-    if (event.key === 'ArrowUp' || event.key === 'PageUp' || event.key === 'Home') {
-      cancelProgrammaticScrollByUser();
-    }
-    recordGenuineActivity();
-  };
-
-  const handleScroll = () => {
-    if (scrollRafPending) {
-      return;
-    }
-    scrollRafPending = true;
-    window.requestAnimationFrame(() => {
-      scrollRafPending = false;
-      evaluateManualScrollDepth();
+    fireCustomEventOnce('Florence_Lead', {
+      params: { source_event: sourceEvent },
+      touchActivity: true,
+      synchronous: true,
     });
-  };
+  }
 
-  const handleHashOrPopState = () => {
-    beginProgrammaticScroll();
-  };
+  /* ------------------------------------------------------------------------ */
+  /* Public Event Trigger API                                                 */
+  /* ------------------------------------------------------------------------ */
 
-  const handleScrollEnd = () => {
-    if (isProgrammaticScrollActive) {
+  function trackViewPlan(): void {
+    if (!checkAuthorized()) {
+      return;
+    }
+    fireCustomEventOnce('Florence_ViewPlan', {
+      params: { project: 'Azizi Florence, Sharjah' },
+      touchActivity: true,
+      synchronous: true,
+    });
+  }
+
+  function trackWhatsAppInterest(): void {
+    if (!checkAuthorized()) {
+      return;
+    }
+    fireCustomEventOnce('Florence_Interest', {
+      params: { project: 'Azizi Florence, Sharjah', intent: 'direct_whatsapp' },
+      touchActivity: true,
+      synchronous: true,
+      onResult: (result) => {
+        if (result.blockedByAuthorization || result.blockedByConsent || !hasTrackingConsent()) {
+          return;
+        }
+        // Strict OR logic: fire Florence_Lead only if Florence_Interest fired in this session
+        if (result.fired || Boolean(readLatestState()?.events.Florence_Interest)) {
+          triggerLeadIfNeeded('Florence_Interest');
+        }
+      },
+    });
+  }
+
+  const VALID_APARTMENT_OPTIONS = new Set(['Studio', '1 Bedroom', '2 & 3 Bedrooms']);
+
+  function trackRegistered(apartmentPreference: string): void {
+    if (!checkAuthorized()) {
+      return;
+    }
+    if (!apartmentPreference || !VALID_APARTMENT_OPTIONS.has(apartmentPreference.trim())) {
+      return;
+    }
+    fireCustomEventOnce('Florence_Register', {
+      params: {
+        project: 'Azizi Florence, Sharjah',
+        apartment_preference: apartmentPreference.trim(),
+      },
+      touchActivity: true,
+      synchronous: true,
+      onResult: (result) => {
+        if (result.blockedByAuthorization || result.blockedByConsent || !hasTrackingConsent()) {
+          return;
+        }
+        // Strict OR logic: fire Florence_Lead at most once per session
+        if (result.fired || Boolean(readLatestState()?.events.Florence_Register)) {
+          triggerLeadIfNeeded('Florence_Register');
+        }
+      },
+    });
+  }
+
+  function beginProgrammaticScroll(): void {
+    if (!checkAuthorized()) {
+      return;
+    }
+    isProgrammaticScrollActive = true;
+    lastKnownScrollY = window.scrollY;
+    if (programmaticScrollSettleTimer !== null) {
+      window.clearTimeout(programmaticScrollSettleTimer);
+    }
+    programmaticScrollSettleTimer = window.setTimeout(() => {
       isProgrammaticScrollActive = false;
       lastKnownScrollY = window.scrollY;
-      if (programmaticScrollSettleTimer !== null) {
-        window.clearTimeout(programmaticScrollSettleTimer);
-        programmaticScrollSettleTimer = null;
-      }
-    }
-  };
+      programmaticScrollSettleTimer = null;
+    }, 900);
+  }
 
-  // Safely reconcile and persist activity timestamp on page hide without overwriting newer sessions
-  const handlePageHide = () => {
-    isScrollbarDragging = false;
-    const current = memoryState;
-    if (!current) {
+  function extendProgrammaticScrollSettle(): void {
+    if (!isProgrammaticScrollActive) {
       return;
     }
-    const now = Date.now();
-    tryRunWithExclusiveSyncLock(() => {
-      const stored = parseSessionState(safeReadStorage(SESSION_STORAGE_KEY));
-      const { state: reconciled, shouldPersist } = reconcileTwoStates(
-        current,
-        stored,
-        now
-      );
-      memoryState = reconciled;
-      if (shouldPersist) {
-        safeWriteStorage(SESSION_STORAGE_KEY, JSON.stringify(reconciled));
-      }
-    }, 0);
-  };
+    if (programmaticScrollSettleTimer !== null) {
+      window.clearTimeout(programmaticScrollSettleTimer);
+    }
+    programmaticScrollSettleTimer = window.setTimeout(() => {
+      isProgrammaticScrollActive = false;
+      lastKnownScrollY = window.scrollY;
+      programmaticScrollSettleTimer = null;
+    }, 220);
+  }
 
-  window.addEventListener('storage', handleStorage);
-  window.addEventListener('click', handleClick, { passive: true });
-  window.addEventListener('pointerdown', handlePointerDown, { passive: true });
-  window.addEventListener('pointerup', handlePointerRelease, { passive: true });
-  window.addEventListener('pointercancel', handlePointerRelease, { passive: true });
-  window.addEventListener('blur', handlePointerRelease, { passive: true });
-  document.addEventListener('visibilitychange', handleVisibilityChange);
-  window.addEventListener('wheel', handleWheel, { passive: true });
-  window.addEventListener('touchstart', handleTouchStart, { passive: true });
-  window.addEventListener('touchmove', handleTouchMove, { passive: true });
-  window.addEventListener('touchend', handleTouchEnd, { passive: true });
-  window.addEventListener('keydown', handleKeyDown, { passive: true });
-  window.addEventListener('scroll', handleScroll, { passive: true });
-  window.addEventListener('scrollend', handleScrollEnd, { passive: true });
-  window.addEventListener('hashchange', handleHashOrPopState, { passive: true });
-  window.addEventListener('popstate', handleHashOrPopState, { passive: true });
-  window.addEventListener('pagehide', handlePageHide);
-
-  // Establish / resume session and fire Florence_PageView once per session
-  fireCustomEventOnce('Florence_PageView', {
-    params: { project: 'Azizi Florence, Sharjah' },
-    touchActivity: true,
-    synchronous: false,
-  });
-
-  cleanupListeners = () => {
-    window.removeEventListener('storage', handleStorage);
-    window.removeEventListener('click', handleClick);
-    window.removeEventListener('pointerdown', handlePointerDown);
-    window.removeEventListener('pointerup', handlePointerRelease);
-    window.removeEventListener('pointercancel', handlePointerRelease);
-    window.removeEventListener('blur', handlePointerRelease);
-    document.removeEventListener('visibilitychange', handleVisibilityChange);
-    window.removeEventListener('wheel', handleWheel);
-    window.removeEventListener('touchstart', handleTouchStart);
-    window.removeEventListener('touchmove', handleTouchMove);
-    window.removeEventListener('touchend', handleTouchEnd);
-    window.removeEventListener('keydown', handleKeyDown);
-    window.removeEventListener('scroll', handleScroll);
-    window.removeEventListener('scrollend', handleScrollEnd);
-    window.removeEventListener('hashchange', handleHashOrPopState);
-    window.removeEventListener('popstate', handleHashOrPopState);
-    window.removeEventListener('pagehide', handlePageHide);
-    isScrollbarDragging = false;
+  function cancelProgrammaticScrollByUser(): void {
+    if (!isProgrammaticScrollActive) {
+      return;
+    }
+    isProgrammaticScrollActive = false;
     if (programmaticScrollSettleTimer !== null) {
       window.clearTimeout(programmaticScrollSettleTimer);
       programmaticScrollSettleTimer = null;
     }
-    if (broadcastChannel) {
-      broadcastChannel.close();
-      broadcastChannel = null;
-    }
-    isInitialized = false;
-    cleanupListeners = null;
-  };
+  }
 
-  return cleanupListeners;
+  /* ------------------------------------------------------------------------ */
+  /* Activity & Scroll Evaluation                                             */
+  /* ------------------------------------------------------------------------ */
+
+  function recordGenuineActivity(): void {
+    if (!checkAuthorized()) {
+      return;
+    }
+    const now = Date.now();
+    ensureActiveSession(now, true);
+  }
+
+  function markManualScrollIntent(): void {
+    lastManualScrollIntentAt = Date.now();
+    cancelProgrammaticScrollByUser();
+    recordGenuineActivity();
+  }
+
+  function evaluateManualScrollDepth(): void {
+    if (!checkAuthorized()) {
+      return;
+    }
+
+    const now = Date.now();
+    const currentScrollY = window.scrollY;
+
+    // Never evaluate during initial load grace window
+    if (now - initializedAt < INITIAL_SCROLL_GRACE_MS) {
+      lastKnownScrollY = currentScrollY;
+      return;
+    }
+
+    // Suppress automatic / button-induced / anchor-induced scrolling completely
+    if (isProgrammaticScrollActive) {
+      lastKnownScrollY = currentScrollY;
+      extendProgrammaticScrollSettle();
+      return;
+    }
+
+    // Only genuine downward scrolling counts
+    const isDownward = currentScrollY > lastKnownScrollY;
+    lastKnownScrollY = currentScrollY;
+
+    if (!isDownward) {
+      return;
+    }
+
+    // Require genuine manual scroll intent (active scrollbar drag OR recent wheel/touch/scroll key)
+    const hasManualIntent =
+      isScrollbarDragging ||
+      now - lastManualScrollIntentAt <= MANUAL_SCROLL_INTENT_WINDOW_MS;
+    if (!hasManualIntent) {
+      return;
+    }
+
+    // Keep intent alive throughout continuous manual scrollbar dragging
+    if (isScrollbarDragging) {
+      lastManualScrollIntentAt = now;
+    }
+
+    // Update session activity timestamp on genuine manual scroll
+    ensureActiveSession(now, true);
+
+    const maxScrollable =
+      document.documentElement.scrollHeight - window.innerHeight;
+    if (maxScrollable <= 0) {
+      return;
+    }
+
+    const scrollPercent = (currentScrollY / maxScrollable) * 100;
+
+    if (scrollPercent >= 50) {
+      fireCustomEventOnce('Florence_50Percent', {
+        params: { scroll_depth_threshold: 50 },
+        touchActivity: true,
+        synchronous: true,
+      });
+    }
+
+    if (scrollPercent >= 98) {
+      fireCustomEventOnce('Florence_100Percent', {
+        params: { scroll_depth_threshold: 98 },
+        requiresEvent: 'Florence_50Percent',
+        touchActivity: true,
+        synchronous: true,
+      });
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /* Initialization & Lifecycle                                               */
+  /* ------------------------------------------------------------------------ */
+
+  function initMetaPixelTracking(): () => void {
+    if (typeof window === 'undefined') {
+      return () => {};
+    }
+
+    // Expose read-only inspection / consent API even when disabled
+    window.florenceTracking = {
+      isAuthorized: checkAuthorized,
+      setConsent: setTrackingConsent,
+      hasConsent: hasTrackingConsent,
+      getSessionSnapshot: () => (checkAuthorized() ? readLatestState() : null),
+    };
+
+    // STRICT PRODUCTION AUTHORIZATION GATE:
+    // On unauthorized hostnames or when VITE_META_TRACKING_ENABLED !== 'true',
+    // attach ZERO listeners, create ZERO sessions, touch ZERO storage, fire ZERO events.
+    if (!checkAuthorized()) {
+      return () => {};
+    }
+
+    if (isInitialized && cleanupListeners) {
+      return cleanupListeners;
+    }
+
+    isInitialized = true;
+    initializedAt = Date.now();
+    lastKnownScrollY = window.scrollY;
+
+    // Cross-tab BroadcastChannel
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        broadcastChannel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+        broadcastChannel.addEventListener(
+          'message',
+          (event: MessageEvent<BroadcastMessage>) => {
+            const msg = event.data;
+            if (!msg) return;
+            if (msg.type === 'STATE_SYNC') {
+              mergeExternalState(msg.state);
+            } else if (msg.type === 'EVENT_FIRED') {
+              firedInMemory.add(`${msg.sessionId}:${msg.eventName}`);
+              const current = readLatestState();
+              if (current && current.sessionId === msg.sessionId) {
+                memoryState = {
+                  ...current,
+                  events: {
+                    ...current.events,
+                    [msg.eventName]: msg.record,
+                  },
+                };
+              }
+            }
+          }
+        );
+      } catch {
+        broadcastChannel = null;
+      }
+    }
+
+    // Cross-tab storage event listener
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== SESSION_STORAGE_KEY || !event.newValue) {
+        return;
+      }
+      const incoming = parseSessionState(event.newValue);
+      if (incoming) {
+        mergeExternalState(incoming);
+      }
+    };
+
+    // Genuine user interaction listeners (never extend session via timers/animations)
+    const handleClick = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const anchor = target?.closest('a[href^="#"]');
+      if (anchor) {
+        beginProgrammaticScroll();
+      }
+      recordGenuineActivity();
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const docWidth = document.documentElement.clientWidth;
+      if (event.clientX >= docWidth - 4 && docWidth > 0) {
+        isScrollbarDragging = true;
+        markManualScrollIntent();
+        return;
+      }
+      recordGenuineActivity();
+    };
+
+    const handlePointerRelease = () => {
+      if (isScrollbarDragging) {
+        isScrollbarDragging = false;
+        lastManualScrollIntentAt = Date.now();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        isScrollbarDragging = false;
+      }
+    };
+
+    const handleWheel = (event: WheelEvent) => {
+      if (event.deltaY > 0) {
+        markManualScrollIntent();
+      } else if (event.deltaY < 0) {
+        cancelProgrammaticScrollByUser();
+        recordGenuineActivity();
+      }
+    };
+
+    const handleTouchStart = (event: TouchEvent) => {
+      if (event.touches.length > 0) {
+        lastTouchClientY = event.touches[0].clientY;
+      }
+      recordGenuineActivity();
+    };
+
+    const handleTouchMove = (event: TouchEvent) => {
+      if (event.touches.length === 0 || lastTouchClientY === null) {
+        return;
+      }
+      const currentY = event.touches[0].clientY;
+      const delta = lastTouchClientY - currentY; // Positive = finger dragged up = scroll down
+      lastTouchClientY = currentY;
+      if (delta > 2) {
+        markManualScrollIntent();
+      } else if (delta < -2) {
+        cancelProgrammaticScrollByUser();
+        recordGenuineActivity();
+      }
+    };
+
+    const handleTouchEnd = () => {
+      lastTouchClientY = null;
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const scrollDownKeys = new Set(['ArrowDown', 'PageDown', 'End']);
+      const isSpaceDown = event.key === ' ' && !event.shiftKey;
+      if (scrollDownKeys.has(event.key) || isSpaceDown) {
+        markManualScrollIntent();
+        return;
+      }
+      if (event.key === 'ArrowUp' || event.key === 'PageUp' || event.key === 'Home') {
+        cancelProgrammaticScrollByUser();
+      }
+      recordGenuineActivity();
+    };
+
+    const handleScroll = () => {
+      if (scrollRafPending) {
+        return;
+      }
+      scrollRafPending = true;
+      window.requestAnimationFrame(() => {
+        scrollRafPending = false;
+        evaluateManualScrollDepth();
+      });
+    };
+
+    const handleHashOrPopState = () => {
+      beginProgrammaticScroll();
+    };
+
+    const handleScrollEnd = () => {
+      if (isProgrammaticScrollActive) {
+        isProgrammaticScrollActive = false;
+        lastKnownScrollY = window.scrollY;
+        if (programmaticScrollSettleTimer !== null) {
+          window.clearTimeout(programmaticScrollSettleTimer);
+          programmaticScrollSettleTimer = null;
+        }
+      }
+    };
+
+    // Safely reconcile and persist activity timestamp on page hide without overwriting newer sessions
+    const handlePageHide = () => {
+      isScrollbarDragging = false;
+      const current = memoryState;
+      if (!current || !checkAuthorized()) {
+        return;
+      }
+      const now = Date.now();
+      tryRunWithExclusiveSyncLock(() => {
+        const stored = parseSessionState(safeReadStorage(SESSION_STORAGE_KEY));
+        const { state: reconciled, shouldPersist } = reconcileTwoStates(
+          current,
+          stored,
+          now
+        );
+        memoryState = reconciled;
+        if (shouldPersist) {
+          safeWriteStorage(SESSION_STORAGE_KEY, JSON.stringify(reconciled));
+        }
+      }, 0);
+    };
+
+    window.addEventListener('storage', handleStorage);
+    window.addEventListener('click', handleClick, { passive: true });
+    window.addEventListener('pointerdown', handlePointerDown, { passive: true });
+    window.addEventListener('pointerup', handlePointerRelease, { passive: true });
+    window.addEventListener('pointercancel', handlePointerRelease, { passive: true });
+    window.addEventListener('blur', handlePointerRelease, { passive: true });
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('wheel', handleWheel, { passive: true });
+    window.addEventListener('touchstart', handleTouchStart, { passive: true });
+    window.addEventListener('touchmove', handleTouchMove, { passive: true });
+    window.addEventListener('touchend', handleTouchEnd, { passive: true });
+    window.addEventListener('keydown', handleKeyDown, { passive: true });
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('scrollend', handleScrollEnd, { passive: true });
+    window.addEventListener('hashchange', handleHashOrPopState, { passive: true });
+    window.addEventListener('popstate', handleHashOrPopState, { passive: true });
+    window.addEventListener('pagehide', handlePageHide);
+
+    // Establish / resume session and fire Florence_PageView once per session
+    fireCustomEventOnce('Florence_PageView', {
+      params: { project: 'Azizi Florence, Sharjah' },
+      touchActivity: true,
+      synchronous: false,
+    });
+
+    cleanupListeners = () => {
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('click', handleClick);
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('pointerup', handlePointerRelease);
+      window.removeEventListener('pointercancel', handlePointerRelease);
+      window.removeEventListener('blur', handlePointerRelease);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('wheel', handleWheel);
+      window.removeEventListener('touchstart', handleTouchStart);
+      window.removeEventListener('touchmove', handleTouchMove);
+      window.removeEventListener('touchend', handleTouchEnd);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('scrollend', handleScrollEnd);
+      window.removeEventListener('hashchange', handleHashOrPopState);
+      window.removeEventListener('popstate', handleHashOrPopState);
+      window.removeEventListener('pagehide', handlePageHide);
+      isScrollbarDragging = false;
+      for (const timerId of pendingRetryTimers) {
+        window.clearTimeout(timerId);
+      }
+      pendingRetryTimers.clear();
+      if (programmaticScrollSettleTimer !== null) {
+        window.clearTimeout(programmaticScrollSettleTimer);
+        programmaticScrollSettleTimer = null;
+      }
+      if (broadcastChannel) {
+        broadcastChannel.close();
+        broadcastChannel = null;
+      }
+      isInitialized = false;
+      cleanupListeners = null;
+    };
+
+    return cleanupListeners;
+  }
+
+  return {
+    isTrackingAuthorized: checkAuthorized,
+    hasTrackingConsent,
+    setTrackingConsent,
+    initMetaPixelTracking,
+    trackViewPlan,
+    trackWhatsAppInterest,
+    trackRegistered,
+    beginProgrammaticScroll,
+  };
 }
+
+/* -------------------------------------------------------------------------- */
+/* Default Production Singleton Exports                                       */
+/* -------------------------------------------------------------------------- */
+
+const defaultTracker = createMetaPixelTracker(getDefaultAuthorizationInput);
+
+export const hasTrackingConsent = (): boolean =>
+  defaultTracker.hasTrackingConsent();
+export const setTrackingConsent = (granted: boolean): void =>
+  defaultTracker.setTrackingConsent(granted);
+export const initMetaPixelTracking = (): (() => void) =>
+  defaultTracker.initMetaPixelTracking();
+export const trackViewPlan = (): void => defaultTracker.trackViewPlan();
+export const trackWhatsAppInterest = (): void =>
+  defaultTracker.trackWhatsAppInterest();
+export const trackRegistered = (apartmentPreference: string): void =>
+  defaultTracker.trackRegistered(apartmentPreference);
+export const beginProgrammaticScroll = (): void =>
+  defaultTracker.beginProgrammaticScroll();

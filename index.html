@@ -16,9 +16,49 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#012A18" />
-    <!-- Meta Pixel Code (Single Initialization — Dataset ID: 29159766070361419) -->
+    <!-- Meta Pixel Code (Production-Only Gated Single Initialization — Dataset ID: 29159766070361419) -->
     <script>
       (function (f, b, e, v, n, t, s) {
+        var enabledFlag = '__VITE_META_TRACKING_ENABLED__';
+        var allowlist = [];
+        try {
+          var parsedAllowlist = JSON.parse('__META_AUTHORIZED_HOSTNAMES__');
+          if (Array.isArray(parsedAllowlist)) allowlist = parsedAllowlist;
+        } catch (_) {
+          allowlist = [];
+        }
+        var rawHost = (f.location && f.location.hostname) || '';
+        var host = String(rawHost).trim().toLowerCase();
+        var isValidHost =
+          Boolean(host) &&
+          host.indexOf('*') === -1 &&
+          host.indexOf('/') === -1 &&
+          host.indexOf(':') === -1 &&
+          host.indexOf('?') === -1 &&
+          host.indexOf('#') === -1 &&
+          host.indexOf('@') === -1 &&
+          !/\s/.test(host) &&
+          host.charAt(0) !== '.' &&
+          host.charAt(host.length - 1) !== '.' &&
+          host.indexOf('..') === -1;
+        var isExactAllowlisted = false;
+        if (enabledFlag === 'true' && isValidHost && Array.isArray(allowlist) && allowlist.length > 0) {
+          for (var i = 0; i < allowlist.length; i++) {
+            var entry = typeof allowlist[i] === 'string' ? allowlist[i].trim().toLowerCase() : '';
+            if (
+              entry &&
+              entry.indexOf('*') === -1 &&
+              entry.indexOf('/') === -1 &&
+              entry.indexOf(':') === -1 &&
+              entry === host
+            ) {
+              isExactAllowlisted = true;
+              break;
+            }
+          }
+        }
+        f.__FLORENCE_META_TRACKING_AUTHORIZED__ = isExactAllowlisted;
+        if (!isExactAllowlisted) return;
         if (f.__FLORENCE_META_PIXEL_INITIALIZED__) return;
         if (!f.fbq) {
           n = f.fbq = function () {
