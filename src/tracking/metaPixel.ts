@@ -7,10 +7,11 @@ import {
 
 export { AUTHORIZED_PRODUCTION_HOSTNAMES, META_PIXEL_ID };
 
-const SESSION_STORAGE_KEY = 'florence_meta_tracking_session_v1';
-const SESSION_LOCK_KEY = 'florence_meta_tracking_lock_v1';
+const SESSION_STORAGE_KEY = 'florence_meta_tracking_session_v2';
+const SESSION_LOCK_KEY = 'florence_meta_tracking_lock_v2';
 const CONSENT_STORAGE_KEY = 'florence_tracking_consent';
-const BROADCAST_CHANNEL_NAME = 'florence_meta_tracking_channel_v1';
+const BROADCAST_CHANNEL_NAME = 'florence_meta_tracking_channel_v2';
+const SESSION_SCHEMA_VERSION = 2;
 
 /** 30 consecutive minutes of genuine visitor inactivity */
 export const SESSION_INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
@@ -27,8 +28,17 @@ const INITIAL_SCROLL_GRACE_MS = 600;
 /** Fallback time window for user scroll intent after wheel/touch/key/scrollbar input */
 const MANUAL_SCROLL_INTENT_WINDOW_MS = 2500;
 
-/** Bounded retry backoff schedule (ms) when cross-tab lock is momentarily contended */
-const CONTENTION_RETRY_DELAYS_MS = [20, 40, 80, 120, 200] as const;
+/**
+ * Bounded retry backoff schedule (ms) when cross-tab lock is momentarily contended.
+ * Cumulative window = 2,060ms (exceeds 1,500ms LOCK_TTL_MS so stale-lock expiration recovers cleanly).
+ */
+const CONTENTION_RETRY_DELAYS_MS = [20, 40, 80, 120, 200, 300, 400, 450, 450] as const;
+
+/**
+ * Bounded retry backoff schedule (ms) if window.fbq is temporarily unavailable at dispatch time.
+ * Cumulative window = 2,100ms; preserves the original eventID and never consumes guards before fbq accepts invocation.
+ */
+const DISPATCH_RETRY_DELAYS_MS = [50, 150, 300, 600, 1000] as const;
 
 export type FlorenceEventName =
   | 'Florence_PageView'
@@ -39,12 +49,23 @@ export type FlorenceEventName =
   | 'Florence_Register'
   | 'Florence_Lead';
 
+const VALID_FLORENCE_EVENT_NAMES = new Set<string>([
+  'Florence_PageView',
+  'Florence_50Percent',
+  'Florence_100Percent',
+  'Florence_ViewPlan',
+  'Florence_Interest',
+  'Florence_Register',
+  'Florence_Lead',
+]);
+
 export interface FiredEventRecord {
   eventId: string;
   firedAt: number;
 }
 
 export interface TrackingSessionState {
+  schemaVersion: number;
   sessionId: string;
   startedAt: number;
   lastActivityAt: number;
@@ -56,6 +77,7 @@ type BroadcastMessage =
   | { type: 'STATE_SYNC'; state: TrackingSessionState }
   | {
       type: 'EVENT_FIRED';
+      schemaVersion: number;
       sessionId: string;
       eventName: FlorenceEventName;
       record: FiredEventRecord;
@@ -95,6 +117,7 @@ interface FireResult {
   fired: boolean;
   blockedByAuthorization?: boolean;
   blockedByConsent?: boolean;
+  blockedByUnavailablePixel?: boolean;
   sessionId: string;
   eventId?: string;
 }
@@ -272,19 +295,44 @@ export function createMetaPixelTracker(
       const parsed = JSON.parse(raw) as Partial<TrackingSessionState>;
       if (
         !parsed ||
+        parsed.schemaVersion !== SESSION_SCHEMA_VERSION ||
         typeof parsed.sessionId !== 'string' ||
         typeof parsed.startedAt !== 'number' ||
         typeof parsed.lastActivityAt !== 'number' ||
         typeof parsed.events !== 'object' ||
-        parsed.events === null
+        parsed.events === null ||
+        Array.isArray(parsed.events)
       ) {
         return null;
       }
+
+      const rawEvents = parsed.events as Record<string, unknown>;
+      const sanitizedEvents: Partial<Record<FlorenceEventName, FiredEventRecord>> = {};
+      for (const key of Object.keys(rawEvents)) {
+        // Reject any payload containing legacy/unrecognized event names (e.g. Florence_WhatsApp, Florence_Registered)
+        if (!VALID_FLORENCE_EVENT_NAMES.has(key)) {
+          return null;
+        }
+        const rec = rawEvents[key] as Partial<FiredEventRecord> | null | undefined;
+        if (
+          rec &&
+          typeof rec === 'object' &&
+          typeof rec.eventId === 'string' &&
+          typeof rec.firedAt === 'number'
+        ) {
+          sanitizedEvents[key as FlorenceEventName] = {
+            eventId: rec.eventId,
+            firedAt: rec.firedAt,
+          };
+        }
+      }
+
       return {
+        schemaVersion: SESSION_SCHEMA_VERSION,
         sessionId: parsed.sessionId,
         startedAt: parsed.startedAt,
         lastActivityAt: parsed.lastActivityAt,
-        events: { ...parsed.events },
+        events: sanitizedEvents,
         version: typeof parsed.version === 'number' ? parsed.version : 0,
       };
     } catch {
@@ -298,6 +346,7 @@ export function createMetaPixelTracker(
 
   function createFreshSession(now: number): TrackingSessionState {
     return {
+      schemaVersion: SESSION_SCHEMA_VERSION,
       sessionId: generateUniqueToken('sess'),
       startedAt: now,
       lastActivityAt: now,
@@ -322,6 +371,9 @@ export function createMetaPixelTracker(
       };
       let addedEvent = false;
       for (const key of Object.keys(local.events) as FlorenceEventName[]) {
+        if (!VALID_FLORENCE_EVENT_NAMES.has(key)) {
+          continue;
+        }
         const localRec = local.events[key];
         const storedRec = stored.events[key];
         if (localRec && !storedRec) {
@@ -335,6 +387,7 @@ export function createMetaPixelTracker(
       const shouldPersist = addedEvent || maxActivity > stored.lastActivityAt;
       return {
         state: {
+          schemaVersion: SESSION_SCHEMA_VERSION,
           sessionId: stored.sessionId,
           startedAt: Math.min(stored.startedAt, local.startedAt),
           lastActivityAt: maxActivity,
@@ -588,12 +641,13 @@ export function createMetaPixelTracker(
     const { synchronous = false, onComplete } = options;
 
     if (synchronous) {
-      const attempt = tryRunWithExclusiveSyncLock(fn, 25);
+      // Single non-blocking immediate lock check so WhatsApp navigation is never delayed;
+      // if momentarily contended, schedule bounded async retry covering stale-lock TTL expiration.
+      const attempt = tryRunWithExclusiveSyncLock(fn, 0);
       if (attempt.acquired) {
         onComplete?.(attempt.value);
         return { executed: true, value: attempt.value };
       }
-      // Lock momentarily held by another tab: schedule bounded async retry
       scheduleBoundedLockRetry(fn, onComplete);
       return { executed: false };
     }
@@ -657,27 +711,43 @@ export function createMetaPixelTracker(
   /* Meta Pixel Event Dispatching                                             */
   /* ------------------------------------------------------------------------ */
 
+  function isFbqAvailable(): boolean {
+    return typeof window !== 'undefined' && typeof window.fbq === 'function';
+  }
+
+  /**
+   * Invokes the browser Meta Pixel queue/runtime.
+   * Returns true only when window.fbq is available and accepted the invocation without throwing
+   * (represents client-side Pixel invocation, not confirmed network delivery).
+   */
   function dispatchToFbq(
     eventName: FlorenceEventName,
     eventId: string,
     params?: Record<string, unknown>
-  ): void {
+  ): boolean {
     if (!checkAuthorized()) {
-      return;
+      return false;
     }
     if (!hasTrackingConsent()) {
-      return;
+      return false;
     }
-    if (typeof window === 'undefined' || typeof window.fbq !== 'function') {
-      return;
+    if (!isFbqAvailable()) {
+      return false;
     }
-    // Single Pixel instance initialized in index.html; pass unique eventID for CAPI deduplication
-    window.fbq('trackCustom', eventName, params ?? {}, { eventID: eventId });
+    try {
+      // Single Pixel instance initialized in index.html; pass unique eventID for CAPI deduplication
+      window.fbq!('trackCustom', eventName, params ?? {}, { eventID: eventId });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
    * Atomically checks authorization, consent, session validity, prerequisite event,
-   * and per-session once-only guards under an exclusive lock before committing or dispatching.
+   * once-only guards, and window.fbq availability under an exclusive lock before
+   * committing any event guard. Preserves the original eventID across retries for
+   * the same session occurrence.
    */
   function fireCustomEventOnce(
     eventName: FlorenceEventName,
@@ -701,102 +771,156 @@ export function createMetaPixelTracker(
       onResult,
     } = options;
 
-    let outcome: FireResult = { fired: false, sessionId: memoryState?.sessionId ?? '' };
+    let reservedEventId: string | null = null;
+    let reservedSessionId: string | null = null;
+    let dispatchRetryIndex = 0;
 
-    runCoordinated(
-      () => {
-        if (!checkAuthorized()) {
-          outcome = {
-            fired: false,
-            blockedByAuthorization: true,
-            sessionId: '',
-          };
-          return outcome;
-        }
+    const executeAttempt = (useSync: boolean): FireResult => {
+      let outcome: FireResult = { fired: false, sessionId: memoryState?.sessionId ?? '' };
 
-        const now = Date.now();
-        const { state } = ensureActiveSession(now, touchActivity);
-        const guardKey = `${state.sessionId}:${eventName}`;
+      runCoordinated(
+        () => {
+          if (!checkAuthorized()) {
+            outcome = {
+              fired: false,
+              blockedByAuthorization: true,
+              sessionId: '',
+            };
+            return outcome;
+          }
 
-        // CRITICAL: Check consent BEFORE committing any guard to firedInMemory or localStorage.
-        if (!hasTrackingConsent()) {
-          outcome = {
-            fired: false,
-            blockedByConsent: true,
-            sessionId: state.sessionId,
-          };
-          return outcome;
-        }
+          const now = Date.now();
+          const { state } = ensureActiveSession(now, touchActivity);
+          const guardKey = `${state.sessionId}:${eventName}`;
 
-        // Prerequisite check (e.g. Florence_100Percent requires Florence_50Percent in same session)
-        if (requiresEvent) {
-          const prereqKey = `${state.sessionId}:${requiresEvent}`;
-          const hasPrereq =
-            Boolean(state.events[requiresEvent]) || firedInMemory.has(prereqKey);
-          if (!hasPrereq) {
+          // CRITICAL: Check consent BEFORE committing any guard to firedInMemory or localStorage.
+          if (!hasTrackingConsent()) {
+            outcome = {
+              fired: false,
+              blockedByConsent: true,
+              sessionId: state.sessionId,
+            };
+            return outcome;
+          }
+
+          // Prerequisite check (e.g. Florence_100Percent requires Florence_50Percent in same session)
+          if (requiresEvent) {
+            const prereqKey = `${state.sessionId}:${requiresEvent}`;
+            const hasPrereq =
+              Boolean(state.events[requiresEvent]) || firedInMemory.has(prereqKey);
+            if (!hasPrereq) {
+              outcome = { fired: false, sessionId: state.sessionId };
+              return outcome;
+            }
+          }
+
+          // Strict once-per-session duplicate guard (memory + localStorage)
+          if (firedInMemory.has(guardKey) || state.events[eventName]) {
+            firedInMemory.add(guardKey);
             outcome = { fired: false, sessionId: state.sessionId };
             return outcome;
           }
-        }
 
-        // Strict once-per-session duplicate guard (memory + localStorage)
-        if (firedInMemory.has(guardKey) || state.events[eventName]) {
-          firedInMemory.add(guardKey);
-          outcome = { fired: false, sessionId: state.sessionId };
-          return outcome;
-        }
+          // Re-read storage immediately prior to commit to guarantee latest cross-tab snapshot
+          const latestStored = parseSessionState(safeReadStorage(SESSION_STORAGE_KEY));
+          const baseState = reconcileTwoStates(state, latestStored, now).state;
+          const baseGuardKey = `${baseState.sessionId}:${eventName}`;
 
-        // Re-read storage immediately prior to commit to guarantee latest cross-tab snapshot
-        const latestStored = parseSessionState(safeReadStorage(SESSION_STORAGE_KEY));
-        const baseState = reconcileTwoStates(state, latestStored, now).state;
-        const baseGuardKey = `${baseState.sessionId}:${eventName}`;
+          if (firedInMemory.has(baseGuardKey) || baseState.events[eventName]) {
+            memoryState = baseState;
+            firedInMemory.add(baseGuardKey);
+            outcome = { fired: false, sessionId: baseState.sessionId };
+            return outcome;
+          }
 
-        if (firedInMemory.has(baseGuardKey) || baseState.events[eventName]) {
-          memoryState = baseState;
+          // Preserve original eventID across retries within the same session;
+          // rotate eventID if the session expired and rolled over before retry completed.
+          if (!reservedEventId || reservedSessionId !== baseState.sessionId) {
+            reservedEventId = createEventId(eventName, baseState.sessionId);
+            reservedSessionId = baseState.sessionId;
+          }
+          const eventId = reservedEventId;
+
+          // CRITICAL: Verify Meta Pixel dispatch function is available BEFORE committing any guard
+          if (!isFbqAvailable()) {
+            outcome = {
+              fired: false,
+              blockedByUnavailablePixel: true,
+              sessionId: baseState.sessionId,
+              eventId,
+            };
+            return outcome;
+          }
+
+          // Prevent synchronous re-entrancy while invoking fbq; roll back if invocation fails
           firedInMemory.add(baseGuardKey);
-          outcome = { fired: false, sessionId: baseState.sessionId };
+          const dispatched = dispatchToFbq(eventName, eventId, params);
+          if (!dispatched) {
+            firedInMemory.delete(baseGuardKey);
+            outcome = {
+              fired: false,
+              blockedByUnavailablePixel: true,
+              sessionId: baseState.sessionId,
+              eventId,
+            };
+            return outcome;
+          }
+
+          // Commit guard ONLY after window.fbq accepted the event invocation
+          const record: FiredEventRecord = { eventId, firedAt: now };
+
+          const nextState: TrackingSessionState = {
+            ...baseState,
+            schemaVersion: SESSION_SCHEMA_VERSION,
+            lastActivityAt: touchActivity ? now : baseState.lastActivityAt,
+            events: {
+              ...baseState.events,
+              [eventName]: record,
+            },
+            version: baseState.version + 1,
+          };
+
+          persistState(nextState);
+          lastActivityFlushAt = now;
+
+          broadcastMessage({
+            type: 'EVENT_FIRED',
+            schemaVersion: SESSION_SCHEMA_VERSION,
+            sessionId: nextState.sessionId,
+            eventName,
+            record,
+          });
+
+          outcome = { fired: true, sessionId: nextState.sessionId, eventId };
           return outcome;
-        }
-
-        // Commit guard FIRST so rapid double-clicks or re-renders can never double-fire
-        const eventId = createEventId(eventName, baseState.sessionId);
-        const record: FiredEventRecord = { eventId, firedAt: now };
-
-        const nextState: TrackingSessionState = {
-          ...baseState,
-          lastActivityAt: touchActivity ? now : baseState.lastActivityAt,
-          events: {
-            ...baseState.events,
-            [eventName]: record,
-          },
-          version: baseState.version + 1,
-        };
-
-        firedInMemory.add(baseGuardKey);
-        persistState(nextState);
-        lastActivityFlushAt = now;
-
-        broadcastMessage({
-          type: 'EVENT_FIRED',
-          sessionId: nextState.sessionId,
-          eventName,
-          record,
-        });
-
-        dispatchToFbq(eventName, eventId, params);
-
-        outcome = { fired: true, sessionId: nextState.sessionId, eventId };
-        return outcome;
-      },
-      {
-        synchronous,
-        onComplete: (res) => {
-          onResult?.(res);
         },
-      }
-    );
+        {
+          synchronous: useSync,
+          onComplete: (res) => {
+            if (
+              res.blockedByUnavailablePixel &&
+              dispatchRetryIndex < DISPATCH_RETRY_DELAYS_MS.length &&
+              checkAuthorized() &&
+              hasTrackingConsent()
+            ) {
+              const delay = DISPATCH_RETRY_DELAYS_MS[dispatchRetryIndex];
+              dispatchRetryIndex += 1;
+              const timerId = window.setTimeout(() => {
+                pendingRetryTimers.delete(timerId);
+                executeAttempt(false);
+              }, delay);
+              pendingRetryTimers.add(timerId);
+              return;
+            }
+            onResult?.(res);
+          },
+        }
+      );
 
-    return outcome;
+      return outcome;
+    };
+
+    return executeAttempt(synchronous);
   }
 
   function triggerLeadIfNeeded(
@@ -836,7 +960,12 @@ export function createMetaPixelTracker(
       touchActivity: true,
       synchronous: true,
       onResult: (result) => {
-        if (result.blockedByAuthorization || result.blockedByConsent || !hasTrackingConsent()) {
+        if (
+          result.blockedByAuthorization ||
+          result.blockedByConsent ||
+          result.blockedByUnavailablePixel ||
+          !hasTrackingConsent()
+        ) {
           return;
         }
         // Strict OR logic: fire Florence_Lead only if Florence_Interest fired in this session
@@ -864,7 +993,12 @@ export function createMetaPixelTracker(
       touchActivity: true,
       synchronous: true,
       onResult: (result) => {
-        if (result.blockedByAuthorization || result.blockedByConsent || !hasTrackingConsent()) {
+        if (
+          result.blockedByAuthorization ||
+          result.blockedByConsent ||
+          result.blockedByUnavailablePixel ||
+          !hasTrackingConsent()
+        ) {
           return;
         }
         // Strict OR logic: fire Florence_Lead at most once per session
@@ -956,7 +1090,8 @@ export function createMetaPixelTracker(
     }
 
     // Only genuine downward scrolling counts
-    const isDownward = currentScrollY > lastKnownScrollY;
+    const previousScrollY = lastKnownScrollY;
+    const isDownward = currentScrollY > previousScrollY;
     lastKnownScrollY = currentScrollY;
 
     if (!isDownward) {
@@ -985,9 +1120,17 @@ export function createMetaPixelTracker(
       return;
     }
 
-    const scrollPercent = (currentScrollY / maxScrollable) * 100;
+    // Genuine manual downward threshold crossings based on absolute depth (never cumulative distance).
+    // Programmatic jumps, anchor navigation, automatic scrolling, and scroll restoration update
+    // lastKnownScrollY without firing events, so small manual scrolls afterward cannot retroactively
+    // qualify skipped thresholds.
+    const previousPercent = (previousScrollY / maxScrollable) * 100;
+    const currentPercent = (currentScrollY / maxScrollable) * 100;
 
-    if (scrollPercent >= 50) {
+    const crossed50Downward = previousPercent < 50 && currentPercent >= 50;
+    const crossed98Downward = previousPercent < 98 && currentPercent >= 98;
+
+    if (crossed50Downward) {
       fireCustomEventOnce('Florence_50Percent', {
         params: { scroll_depth_threshold: 50 },
         touchActivity: true,
@@ -995,7 +1138,7 @@ export function createMetaPixelTracker(
       });
     }
 
-    if (scrollPercent >= 98) {
+    if (crossed98Downward) {
       fireCustomEventOnce('Florence_100Percent', {
         params: { scroll_depth_threshold: 98 },
         requiresEvent: 'Florence_50Percent',
@@ -1037,7 +1180,7 @@ export function createMetaPixelTracker(
     initializedAt = Date.now();
     lastKnownScrollY = window.scrollY;
 
-    // Cross-tab BroadcastChannel
+    // Cross-tab BroadcastChannel (isolated to v2 schema)
     if (typeof BroadcastChannel !== 'undefined') {
       try {
         broadcastChannel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
@@ -1047,8 +1190,17 @@ export function createMetaPixelTracker(
             const msg = event.data;
             if (!msg) return;
             if (msg.type === 'STATE_SYNC') {
+              if (msg.state?.schemaVersion !== SESSION_SCHEMA_VERSION) {
+                return;
+              }
               mergeExternalState(msg.state);
             } else if (msg.type === 'EVENT_FIRED') {
+              if (
+                msg.schemaVersion !== SESSION_SCHEMA_VERSION ||
+                !VALID_FLORENCE_EVENT_NAMES.has(msg.eventName)
+              ) {
+                return;
+              }
               firedInMemory.add(`${msg.sessionId}:${msg.eventName}`);
               const current = readLatestState();
               if (current && current.sessionId === msg.sessionId) {
