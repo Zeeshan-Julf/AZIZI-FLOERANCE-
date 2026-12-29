@@ -8,6 +8,7 @@ import {
 } from 'react';
 import {
   APARTMENT_OPTIONS,
+  BROCHURE_CONFIG,
   PRIMARY_INTEREST_MESSAGE,
   getRegistrationWhatsAppMessage,
   getWhatsAppUrlForMessage,
@@ -24,6 +25,10 @@ import {
   StudioUnitIcon,
   WhatsAppIcon,
 } from './Icons';
+import {
+  trackRegistered,
+  trackWhatsAppInterest,
+} from '../tracking/metaPixel';
 
 type ModalStage = 'confirm' | 'register';
 
@@ -158,7 +163,8 @@ export function WhatsAppFlowModal({ isOpen, onClose }: WhatsAppFlowModalProps) {
       return '#';
     }
     return getWhatsAppUrlForMessage(
-      getRegistrationWhatsAppMessage(selectedOption.label)
+      getRegistrationWhatsAppMessage(selectedOption.label),
+      BROCHURE_CONFIG.registrationWhatsAppNumber
     );
   }, [selectedOption]);
 
@@ -190,16 +196,42 @@ export function WhatsAppFlowModal({ isOpen, onClose }: WhatsAppFlowModalProps) {
     });
   }, []);
 
-  const handleGuardedWhatsAppClick = useCallback(
+  const handlePrimaryWhatsAppClick = useCallback(
     (event: MouseEvent<HTMLAnchorElement>) => {
       const now = Date.now();
       if (now - lastWhatsAppOpenRef.current < WHATSAPP_CLICK_COOLDOWN_MS) {
         event.preventDefault();
         return;
       }
+      if (!primaryWhatsAppUrl.startsWith('https://wa.me/')) {
+        event.preventDefault();
+        return;
+      }
       lastWhatsAppOpenRef.current = now;
+      trackWhatsAppInterest();
     },
-    []
+    [primaryWhatsAppUrl]
+  );
+
+  const handleProceedRegistrationClick = useCallback(
+    (event: MouseEvent<HTMLAnchorElement>) => {
+      const now = Date.now();
+      if (now - lastWhatsAppOpenRef.current < WHATSAPP_CLICK_COOLDOWN_MS) {
+        event.preventDefault();
+        return;
+      }
+      if (
+        !isRegistrationReady ||
+        !selectedOption ||
+        !registrationWhatsAppUrl.startsWith('https://wa.me/')
+      ) {
+        event.preventDefault();
+        return;
+      }
+      lastWhatsAppOpenRef.current = now;
+      trackRegistered(selectedOption.label);
+    },
+    [isRegistrationReady, registrationWhatsAppUrl, selectedOption]
   );
 
   const handleBackdropClick = useCallback(
@@ -347,7 +379,7 @@ export function WhatsAppFlowModal({ isOpen, onClose }: WhatsAppFlowModalProps) {
                   href={primaryWhatsAppUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={handleGuardedWhatsAppClick}
+                  onClick={handlePrimaryWhatsAppClick}
                   className="flex h-[50px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#175B40] px-4 text-[14.5px] font-semibold text-white whitespace-nowrap transition-[background-color,transform] duration-150 hover:bg-[#124933] active:scale-[0.99] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#175B40] focus-visible:ring-offset-2 focus-visible:ring-offset-[#FCFBF5]"
                 >
                   <WhatsAppIcon className="h-[18px] w-[18px] shrink-0 text-white" />
@@ -500,7 +532,7 @@ export function WhatsAppFlowModal({ isOpen, onClose }: WhatsAppFlowModalProps) {
                     href={registrationWhatsAppUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    onClick={handleGuardedWhatsAppClick}
+                    onClick={handleProceedRegistrationClick}
                     className="flex h-[50px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#D4A017] px-4 text-[14.5px] font-bold text-[#17251B] whitespace-nowrap transition-[background-color,transform] duration-150 hover:bg-[#C39213] active:scale-[0.99] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#17251B] focus-visible:ring-offset-2 focus-visible:ring-offset-[#FCFBF5]"
                   >
                     <WhatsAppIcon className="h-[18px] w-[18px] shrink-0 text-[#17251B]" />

@@ -6,6 +6,9 @@ export const BROCHURE_CONFIG = {
    */
   whatsappNumber: '971500000000',
 
+  /** Dedicated WhatsApp number for the "Register Your Interest" section button */
+  registrationWhatsAppNumber: '971508385779',
+
   whatsappMessage:
     "Hi, I'm interested in Azizi Florence in Sharjah. I would like to know more about the available units and EOI registration process.",
 
@@ -20,8 +23,11 @@ export const BROCHURE_CONFIG = {
   studioPlanSectionId: 'studio-plan',
 } as const;
 
-export function getWhatsAppUrlForMessage(message: string): string {
-  const digitsOnly = BROCHURE_CONFIG.whatsappNumber.replace(/\D/g, '');
+export function getWhatsAppUrlForMessage(
+  message: string,
+  phoneNumber: string = BROCHURE_CONFIG.whatsappNumber
+): string {
+  const digitsOnly = phoneNumber.replace(/\D/g, '');
   const encodedMessage = encodeURIComponent(message);
   return `https://wa.me/${digitsOnly}?text=${encodedMessage}`;
 }

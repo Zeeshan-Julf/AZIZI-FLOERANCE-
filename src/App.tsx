@@ -4,6 +4,11 @@ import { BROCHURE_PAGES } from './data/brochurePages';
 import { BrochurePageImage } from './components/BrochurePageImage';
 import { StickyCtaBar } from './components/StickyCtaBar';
 import { WhatsAppFlowModal } from './components/WhatsAppFlowModal';
+import {
+  beginProgrammaticScroll,
+  initMetaPixelTracking,
+  trackViewPlan,
+} from './tracking/metaPixel';
 
 export default function App() {
   const [showViewPlan, setShowViewPlan] = useState(false);
@@ -11,6 +16,8 @@ export default function App() {
   const [isWhatsAppModalOpen, setIsWhatsAppModalOpen] = useState(false);
 
   useEffect(() => {
+    const cleanupTracking = initMetaPixelTracking();
+
     const viewPlanTimer = window.setTimeout(() => {
       setShowViewPlan(true);
     }, BROCHURE_CONFIG.viewPlanDelayMs);
@@ -22,6 +29,7 @@ export default function App() {
     return () => {
       window.clearTimeout(viewPlanTimer);
       window.clearTimeout(whatsappTimer);
+      cleanupTracking();
     };
   }, []);
 
@@ -31,6 +39,8 @@ export default function App() {
       return;
     }
 
+    trackViewPlan();
+
     const stickyBar = document.getElementById('sticky-cta-bar');
     const barHeight = stickyBar ? stickyBar.getBoundingClientRect().height : 56;
     const targetTop =
@@ -39,6 +49,8 @@ export default function App() {
     const prefersReducedMotion = window.matchMedia(
       '(prefers-reduced-motion: reduce)'
     ).matches;
+
+    beginProgrammaticScroll();
 
     window.scrollTo({
       top: Math.max(0, targetTop),

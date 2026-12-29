@@ -16,6 +16,41 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#012A18" />
+    <!-- Meta Pixel Code (Single Initialization — Dataset ID: 29159766070361419) -->
+    <script>
+      (function (f, b, e, v, n, t, s) {
+        if (f.__FLORENCE_META_PIXEL_INITIALIZED__) return;
+        if (!f.fbq) {
+          n = f.fbq = function () {
+            n.callMethod ? n.callMethod.apply(n, arguments) : n.queue.push(arguments);
+          };
+          if (!f._fbq) f._fbq = n;
+          n.push = n;
+          n.loaded = true;
+          n.version = '2.0';
+          n.queue = [];
+          t = b.createElement(e);
+          t.async = true;
+          t.src = v;
+          s = b.getElementsByTagName(e)[0];
+          s.parentNode.insertBefore(t, s);
+        }
+        var consentDenied = false;
+        try {
+          if (f.__FLORENCE_TRACKING_CONSENT__ === false) {
+            consentDenied = true;
+          } else if (f.localStorage && f.localStorage.getItem('florence_tracking_consent') === 'denied') {
+            consentDenied = true;
+          }
+        } catch (_) {}
+        if (consentDenied) {
+          f.fbq('consent', 'revoke');
+        }
+        f.fbq('init', '29159766070361419');
+        f.__FLORENCE_META_PIXEL_INITIALIZED__ = true;
+      })(window, document, 'script', 'https://connect.facebook.net/en_US/fbevents.js');
+    </script>
+    <!-- End Meta Pixel Code -->
     <link
       rel="preload"
       as="image"
