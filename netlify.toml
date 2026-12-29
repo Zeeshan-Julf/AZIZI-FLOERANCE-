@@ -1,0 +1,15 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  VITE_META_TRACKING_ENABLED = "false"
+
+[context.production.environment]
+  VITE_META_TRACKING_ENABLED = "true"
+
+[context.deploy-preview.environment]
+  VITE_META_TRACKING_ENABLED = "false"
+
+[context.branch-deploy.environment]
+  VITE_META_TRACKING_ENABLED = "false"
