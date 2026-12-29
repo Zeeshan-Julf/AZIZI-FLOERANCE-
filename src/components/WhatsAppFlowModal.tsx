@@ -383,7 +383,7 @@ export function WhatsAppFlowModal({ isOpen, onClose }: WhatsAppFlowModalProps) {
                   className="flex h-[50px] w-full items-center justify-center gap-2 rounded-[12px] bg-[#175B40] px-4 text-[14.5px] font-semibold text-white whitespace-nowrap transition-[background-color,transform] duration-150 hover:bg-[#124933] active:scale-[0.99] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#175B40] focus-visible:ring-offset-2 focus-visible:ring-offset-[#FCFBF5]"
                 >
                   <WhatsAppIcon className="h-[18px] w-[18px] shrink-0 text-white" />
-                  <span className="truncate">Yes, I&apos;m Interested in Florence</span>
+                  <span className="truncate">Yes, I&apos;m Interested to Know More</span>
                 </a>
 
                 <button

@@ -86,6 +86,7 @@
         if (consentDenied) {
           f.fbq('consent', 'revoke');
         }
+        f.fbq('set', 'autoConfig', false, '29159766070361419');
         f.fbq('init', '29159766070361419');
         f.__FLORENCE_META_PIXEL_INITIALIZED__ = true;
       })(window, document, 'script', 'https://connect.facebook.net/en_US/fbevents.js');
