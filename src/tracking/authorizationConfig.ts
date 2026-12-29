@@ -2,14 +2,17 @@ export const META_PIXEL_ID = '29159766070361419';
 
 /**
  * Explicit allowlist of exact, lowercase production hostnames authorized to run
- * Meta Pixel tracking (e.g. ['azizi-florence.example.com', 'www.azizi-florence.example.com']).
+ * Meta Pixel tracking.
  *
- * Intentionally EMPTY by default so development, localhost, preview, and staging
- * environments can never send events to the production Meta dataset.
+ * Tracking still requires BOTH:
+ * 1) VITE_META_TRACKING_ENABLED === 'true' (configured in the Netlify production build env)
+ * 2) Current hostname exactly matching an entry in this allowlist
  *
- * Wildcards (e.g. '*.example.com'), protocols, ports, and paths are rejected.
+ * Wildcards (e.g. '*.netlify.app'), protocols, ports, and paths are rejected.
  */
-export const AUTHORIZED_PRODUCTION_HOSTNAMES: readonly string[] = [];
+export const AUTHORIZED_PRODUCTION_HOSTNAMES: readonly string[] = [
+  'florence-sharjah-ssr.netlify.app',
+];
 
 export function normalizeExactHostname(raw: unknown): string | null {
   if (typeof raw !== 'string') {
