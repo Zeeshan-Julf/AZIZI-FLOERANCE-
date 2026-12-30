@@ -28,6 +28,16 @@ const INITIAL_SCROLL_GRACE_MS = 600;
 /** Fallback time window for user scroll intent after wheel/touch/key/scrollbar input */
 const MANUAL_SCROLL_INTENT_WINDOW_MS = 2500;
 
+/** DOM ID for the brochure image stack container used for container-relative scroll depth */
+const BROCHURE_CONTAINER_ID = 'florence-brochure-container';
+
+/** Brief settle window ignoring brochure container height reflows / layout shifts */
+const LAYOUT_SHIFT_SETTLE_MS = 250;
+
+/** Absolute container-relative scroll thresholds for the 11-page brochure */
+const SCROLL_THRESHOLD_50_PERCENT = 50;
+const SCROLL_THRESHOLD_100_PERCENT = 99;
+
 /**
  * Bounded retry backoff schedule (ms) when cross-tab lock is momentarily contended.
  * Cumulative window = 2,060ms (exceeds 1,500ms LOCK_TTL_MS so stale-lock expiration recovers cleanly).
@@ -246,6 +256,9 @@ export function createMetaPixelTracker(
   let isProgrammaticScrollActive = false;
   let programmaticScrollSettleTimer: number | null = null;
   let scrollRafPending = false;
+  let lastMeasuredContainerHeight: number | null = null;
+  let lastLayoutShiftAt: number | null = null;
+  let brochureResizeObserver: ResizeObserver | null = null;
 
   function checkAuthorized(): boolean {
     if (typeof window === 'undefined') {
@@ -1068,6 +1081,60 @@ export function createMetaPixelTracker(
     recordGenuineActivity();
   }
 
+  function getBrochureContainerElement(): HTMLElement | null {
+    if (typeof document === 'undefined') {
+      return null;
+    }
+    if (typeof document.getElementById === 'function') {
+      const byId = document.getElementById(BROCHURE_CONTAINER_ID);
+      if (byId) {
+        return byId;
+      }
+    }
+    if (typeof document.querySelector === 'function') {
+      const byAttr = document.querySelector<HTMLElement>(
+        '[data-brochure-container="true"]'
+      );
+      if (byAttr) {
+        return byAttr;
+      }
+    }
+    return null;
+  }
+
+  function getBrochureScrollMetrics(currentScrollY: number): {
+    containerTop: number;
+    containerHeight: number;
+    maxScrollable: number;
+  } | null {
+    const container = getBrochureContainerElement();
+    if (container && typeof container.getBoundingClientRect === 'function') {
+      const rect = container.getBoundingClientRect();
+      const containerHeight = rect.height;
+      if (!Number.isFinite(containerHeight) || containerHeight <= 0) {
+        return null;
+      }
+      const containerTop = rect.top + currentScrollY;
+      const maxScrollable = containerHeight - window.innerHeight;
+      return {
+        containerTop,
+        containerHeight,
+        maxScrollable,
+      };
+    }
+
+    // Fallback only when brochure container element is absent in minimal non-DOM harnesses
+    const fallbackHeight = document.documentElement?.scrollHeight ?? 0;
+    if (!Number.isFinite(fallbackHeight) || fallbackHeight <= 0) {
+      return null;
+    }
+    return {
+      containerTop: 0,
+      containerHeight: fallbackHeight,
+      maxScrollable: fallbackHeight - window.innerHeight,
+    };
+  }
+
   function evaluateManualScrollDepth(): void {
     if (!checkAuthorized()) {
       return;
@@ -1114,33 +1181,66 @@ export function createMetaPixelTracker(
     // Update session activity timestamp on genuine manual scroll
     ensureActiveSession(now, true);
 
-    const maxScrollable =
-      document.documentElement.scrollHeight - window.innerHeight;
-    if (maxScrollable <= 0) {
+    const metrics = getBrochureScrollMetrics(currentScrollY);
+    if (!metrics || metrics.maxScrollable <= 0) {
       return;
     }
 
-    // Genuine manual downward threshold crossings based on absolute depth (never cumulative distance).
+    // Prevent image loading, resize, or container layout shifts from falsely triggering events
+    if (
+      lastLayoutShiftAt !== null &&
+      now - lastLayoutShiftAt < LAYOUT_SHIFT_SETTLE_MS
+    ) {
+      lastMeasuredContainerHeight = metrics.containerHeight;
+      return;
+    }
+
+    if (
+      lastMeasuredContainerHeight !== null &&
+      Math.abs(metrics.containerHeight - lastMeasuredContainerHeight) > 4
+    ) {
+      lastMeasuredContainerHeight = metrics.containerHeight;
+      lastLayoutShiftAt = now;
+      return;
+    }
+
+    lastMeasuredContainerHeight = metrics.containerHeight;
+
+    // Genuine manual downward threshold crossings based on absolute brochure-container depth
+    // (accounting for all 11 images and their 5px spacing, never cumulative scroll distance).
     // Programmatic jumps, anchor navigation, automatic scrolling, and scroll restoration update
     // lastKnownScrollY without firing events, so small manual scrolls afterward cannot retroactively
     // qualify skipped thresholds.
-    const previousPercent = (previousScrollY / maxScrollable) * 100;
-    const currentPercent = (currentScrollY / maxScrollable) * 100;
+    const previousScrolled = Math.max(
+      0,
+      Math.min(metrics.maxScrollable, previousScrollY - metrics.containerTop)
+    );
+    const currentScrolled = Math.max(
+      0,
+      Math.min(metrics.maxScrollable, currentScrollY - metrics.containerTop)
+    );
 
-    const crossed50Downward = previousPercent < 50 && currentPercent >= 50;
-    const crossed98Downward = previousPercent < 98 && currentPercent >= 98;
+    const previousPercent = (previousScrolled / metrics.maxScrollable) * 100;
+    const currentPercent = (currentScrolled / metrics.maxScrollable) * 100;
+
+    const crossed50Downward =
+      previousPercent < SCROLL_THRESHOLD_50_PERCENT &&
+      currentPercent >= SCROLL_THRESHOLD_50_PERCENT;
+    const crossed99Downward =
+      previousPercent < SCROLL_THRESHOLD_100_PERCENT &&
+      currentPercent >= SCROLL_THRESHOLD_100_PERCENT;
 
     if (crossed50Downward) {
       fireCustomEventOnce('Florence_50Percent', {
-        params: { scroll_depth_threshold: 50 },
+        params: { scroll_depth_threshold: SCROLL_THRESHOLD_50_PERCENT },
         touchActivity: true,
         synchronous: true,
       });
     }
 
-    if (crossed98Downward) {
+    if (crossed99Downward) {
       fireCustomEventOnce('Florence_100Percent', {
-        params: { scroll_depth_threshold: 98 },
+        params: { scroll_depth_threshold: SCROLL_THRESHOLD_100_PERCENT },
         requiresEvent: 'Florence_50Percent',
         touchActivity: true,
         synchronous: true,
@@ -1179,6 +1279,35 @@ export function createMetaPixelTracker(
     isInitialized = true;
     initializedAt = Date.now();
     lastKnownScrollY = window.scrollY;
+    lastLayoutShiftAt = null;
+    const initialMetrics = getBrochureScrollMetrics(lastKnownScrollY);
+    lastMeasuredContainerHeight = initialMetrics?.containerHeight ?? null;
+
+    const brochureContainer = getBrochureContainerElement();
+    if (brochureContainer && typeof ResizeObserver !== 'undefined') {
+      try {
+        brochureResizeObserver = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const nextHeight =
+              entry.contentRect?.height ??
+              brochureContainer.getBoundingClientRect().height;
+            if (
+              lastMeasuredContainerHeight !== null &&
+              Math.abs(nextHeight - lastMeasuredContainerHeight) > 4
+            ) {
+              lastLayoutShiftAt = Date.now();
+              lastKnownScrollY = window.scrollY;
+            }
+            if (Number.isFinite(nextHeight) && nextHeight > 0) {
+              lastMeasuredContainerHeight = nextHeight;
+            }
+          }
+        });
+        brochureResizeObserver.observe(brochureContainer);
+      } catch {
+        brochureResizeObserver = null;
+      }
+    }
 
     // Cross-tab BroadcastChannel (isolated to v2 schema)
     if (typeof BroadcastChannel !== 'undefined') {
@@ -1412,6 +1541,12 @@ export function createMetaPixelTracker(
         window.clearTimeout(programmaticScrollSettleTimer);
         programmaticScrollSettleTimer = null;
       }
+      if (brochureResizeObserver) {
+        brochureResizeObserver.disconnect();
+        brochureResizeObserver = null;
+      }
+      lastMeasuredContainerHeight = null;
+      lastLayoutShiftAt = null;
       if (broadcastChannel) {
         broadcastChannel.close();
         broadcastChannel = null;

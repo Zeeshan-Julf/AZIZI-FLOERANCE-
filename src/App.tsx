@@ -74,6 +74,8 @@ export default function App() {
 
       <main className="mx-auto w-full max-w-[1200px] bg-white">
         <div
+          id="florence-brochure-container"
+          data-brochure-container="true"
           className="flex w-full flex-col bg-white"
           style={{ rowGap: `${BROCHURE_CONFIG.pageGapPx}px` }}
         >
